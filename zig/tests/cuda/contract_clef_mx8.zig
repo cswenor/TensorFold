@@ -1,5 +1,4 @@
-//! Clef-2's fast-tier MX quantizers and routed-row placement on SM121: activations and weight tiles to MXFP8
-//! (and MXFP4 weights), the device tile plan and the atomic row positions.
+//! Clef-2's fast-tier MX quantizers (MXFP8, MXFP4 weights), the device tile plan and the atomic row positions.
 const std = @import("std");
 const cuda = @import("cuda");
 const gpu_check = @import("check.zig");
@@ -69,8 +68,7 @@ pub fn toE2m1(v: f32) u8 {
     return sign | nearest(@abs(@as(f64, v)), &e2m1s);
 }
 
-/// The UE8M0 byte of the least power of two at or above amax / top (an FP32 quotient), between `least` and 254;
-/// 0 for a zero amax. frexpf(inf) gives exponent 0, so an infinite amax gets 2^0.
+/// UE8M0 byte of the least power of two >= amax / top, in [least, 254]; 0 for a zero amax, 2^0 for an infinite one.
 pub fn scaleByte(amax: f32, top: f32, least: i32) u8 {
     if (!(amax > 0)) return 0;
     if (std.math.isInf(amax)) return @intCast(@max(least, 127));
@@ -251,8 +249,7 @@ pub const Case = struct {
         return true;
     }
 
-    /// BF16 sources a block at a time: zero blocks, blocks near BF16's least and largest exponents, and blocks
-    /// spread over 2^-8 to 2^8.
+    /// BF16 sources a block at a time: zero blocks, BF16's extreme exponents, and blocks spread over 2^-8 to 2^8.
     fn prepareQuantize(self: *Case, rng: std.Random) !void {
         const a = self.arena.allocator();
         const n = self.rows * self.width;
@@ -282,8 +279,7 @@ pub const Case = struct {
         self.out[1] = try self.rig.output(whole / 32);
     }
 
-    /// Plan counts with each tile edge (0, 1, 255 to 257, 512, 513 rows) while pairs last; the rest spread over
-    /// every expert but each fifth. Positions' IDs: each token's eight distinct experts.
+    /// Plan counts at each tile edge (0, 1, 255-257, 512, 513 rows), the rest spread; positions: 8 distinct experts.
     fn preparePairs(self: *Case, salt: usize) !void {
         const a = self.arena.allocator();
         self.pairs = self.rows * 8;
@@ -359,8 +355,7 @@ pub const Case = struct {
         }
     }
 
-    /// Placement as a run gives it, reduced to what no order can change: each pair's token through its row (or its
-    /// untouched position when rejected), each expert's fill, and each expert's rows' tokens in ascending order.
+    /// Placement reduced to what no order changes: each pair's token via its row, each fill, each expert's tokens.
     fn view(self: *Case) ![]i32 {
         const v = try self.arena.allocator().alloc(i32, 2 * self.pairs + 256);
         const a = self.rig.gpu.gpa;
@@ -473,8 +468,7 @@ pub const Case = struct {
         return null;
     }
 
-    /// Both candidate scales' squared errors in float64; within 2^-16 of each other either may win, since the
-    /// kernel compares FP32 sums.
+    /// Both candidate scales' squared errors in float64; within 2^-16 either may win (the kernel compares FP32 sums).
     fn fourBit(xs: []const f32, s: u8, codes: []const u8) ?[]const u8 {
         const top: i32 = scaleByte(amaxOf(xs), 6, 2);
         var err = [2]f64{ std.math.inf(f64), std.math.inf(f64) };

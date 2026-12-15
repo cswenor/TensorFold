@@ -1,8 +1,4 @@
-//! Clef-2's fast-tier attention, `full_attn.flash`: both KV groups in one launch at 16-position and 32-key tile edges,
-//! the selection mask from 2,052 tokens (with key tiles no position of a block sees) and rows past n left as they were.
-//! It is not sdpa's bits: its reference is the formula in float64, and each output may move by the BF16 rounding of the
-//! probabilities that weigh its values, the FP32 scores, sums and exponentials, and the BF16 stores. The control
-//! ignores the selection mask.
+//! Clef-2's fast-tier `full_attn.flash` against the float64 formula (not sdpa's bits); the control ignores the mask.
 const std = @import("std");
 const cuda = @import("cuda");
 const ct = @import("core").contract;
@@ -38,7 +34,7 @@ fn gamma(d: usize) f64 {
     return c.gamma(@floatFromInt(d), u32_);
 }
 
-/// One query row's float64 outputs before the gate, its values' weighted magnitude and the relative error a weight carries.
+/// One query row's float64 outputs before the gate, its values' weighted magnitude and a weight's relative error.
 const Row = struct {
     x: [dim]f64 = undefined,
     a: [dim]f64 = undefined,
@@ -139,8 +135,7 @@ pub const Case = struct {
         return complete <= 512 or j / 4 >= complete or self.mask[pos * self.groups() + j / 4] != 0;
     }
 
-    // Values at key 0 reach every row; one value column of group 1 holds both infinities across keys 0 and 1, which
-    // position 0 masks; an infinite key gives ±Inf and NaN scores; one row's only visible score is -Inf.
+    // Non-finite values at key 0 (and ±Inf at keys 0-1 that position 0 masks), an infinite key, an all -Inf row.
     fn plant(self: *Case) void {
         const nan = c.toBf16(std.math.nan(f32));
         const inf = c.toBf16(std.math.inf(f32));
@@ -194,8 +189,7 @@ pub const Case = struct {
         p[2] = try self.rig.input(std.mem.sliceAsBytes(self.v));
         p[3] = try self.rig.input(std.mem.sliceAsBytes(self.qg));
         p[4] = 0;
-        // As the engine selects: no mask below 2,052 tokens. Groups 0-7 and 16-23 are hidden from every position with
-        // 513 complete groups, so blocks past position 2,063 skip their first and third key tiles.
+        // As the engine selects: a mask from 2,052 tokens, hiding groups 0-7 and 16-23 so late blocks skip key tiles.
         if (n >= 2052) {
             const width = self.groups();
             self.mask = try self.arena.allocator().alloc(u8, n * width);
@@ -228,8 +222,7 @@ pub const Case = struct {
         return bf(1.0 / (1.0 + @exp(-@as(f64, c.fromBf16(self.qg[gi(pos, head, d)])))));
     }
 
-    /// The formula in float64 for one query row: softmax(q.k / 16) over the visible keys times the values. A row with
-    /// no score above -Inf weighs its keys 0, as the kernel does (stated rule); a NaN score makes the row NaN.
+    /// softmax(q.k / 16) over the visible keys times the values, in float64 (an all -Inf row weighs its keys 0).
     fn row(self: *const Case, kv: usize, pos: usize, h: usize, r: *Row, scratch: []f64) void {
         const n = self.n;
         const query = self.q[self.qi(kv, pos, h, 0)..][0..dim];
@@ -275,8 +268,7 @@ pub const Case = struct {
             x.* = if (l > 0) ox / l else ox * 0;
             y.* = if (l > 0) ay / l else 0;
         }
-        // Stated rule: a key the row's block reads in its 32-key steps but the row masks enters P x V with p = 0, so a
-        // non-finite value there makes that column NaN (as sdpa's 128-key tiles do). Gate 1 runs no selection mask.
+        // Stated rule: a masked key in the block's 32-key steps enters P x V with p = 0 (a non-finite value: NaN).
         const last = @min(pos / block * block + block, n);
         for (0..@min((last + step - 1) / step * step, n)) |j| {
             if (self.sees(pos, j)) continue;
@@ -288,8 +280,7 @@ pub const Case = struct {
         r.e = e + 0x1p-21 * @as(f64, @floatFromInt(2 + (pos + step) / step));
     }
 
-    /// The allowed |got - x sg|: each weight's BF16 rounding (u) and FP32 error (e), the FP32 sums of the values and
-    /// the denominator, then the BF16 average and the BF16 gated output.
+    /// The allowed |got - x sg|: weights' BF16 and FP32 errors, the FP32 sums, then the BF16 average and gated output.
     fn allowance(r: *const Row, d: usize, gate: f64) f64 {
         const x = @abs(r.x[d]);
         const pv = gamma(r.seen + 2 * step);

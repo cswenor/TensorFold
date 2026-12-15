@@ -1,5 +1,4 @@
-//! Clef-2's residual inject folded into the next mix's normalization: the bits of residual.inject and then
-//! expert.normalize_warp, and (fast tier) the mix's four inject coefficients made from the projected rows it writes.
+//! Clef-2's inject folded into the next mix's norm: residual.inject then normalize_warp's bits, plus fast coefficients.
 const std = @import("std");
 const cuda = @import("cuda");
 const gpu_check = @import("check.zig");
@@ -186,9 +185,7 @@ pub const Case = struct {
         return true;
     }
 
-    /// Gate 4: exact integer sums. The exact tier's streams become 247 or 1 (squares summing to 63,056); the fast
-    /// tier's become +-16 by stream, so each projection is +-(1 + scale) for odd 1 + scale, with odd weights whose
-    /// later two streams mirror the first two; one weight two larger leaves each coefficient 2 (1 + scale).
+    /// Gate 4: exact integer sums (exact streams 247 or 1; fast streams +-16 with mirrored odd weights: 2 (1 + scale)).
     fn stress(self: *Case) void {
         @memset(self.x, 1);
         for (self.h, 0..) |*v, i| {
@@ -321,8 +318,7 @@ pub const Case = struct {
         return null;
     }
 
-    /// Each coefficient, from the kernel's own BF16 projections: bit-equal to the stated FP32 order (per lane fmaf
-    /// over its 64 values, the warp's shuffle tree, the four stream parts in stream order) and within float64's bound.
+    /// Each coefficient from the kernel's BF16 projections: bit-equal to the stated FP32 order, within float64's bound.
     fn coefficients(self: *Case, coefs: []const u8, proj: []const u8) ?[]const u8 {
         const shape: c.Shape = .{ .rows = self.rows, .n = 8192, .k = 2048 };
         for (0..self.rows * 4) |i| {

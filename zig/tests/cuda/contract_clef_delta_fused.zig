@@ -1,8 +1,4 @@
-//! Clef-2's fast-tier gated delta-net, `delta.fused_chunks`: one block per value head walks the 64-token chunks with the
-//! convolution's history and the FP32 state carried from chunk to chunk, z gated in place and rows past n untouched. It
-//! is not the chunk loop's bits: its reference is the token recurrence in float64, and each output may move by a stated
-//! budget of BF16 steps of its row's scale (the gated RMS norm makes that scale 1) before its own BF16 roundings. The
-//! control launches every chunk alone, so neither the history nor the state crosses a chunk.
+//! Clef-2's fast-tier `delta.fused_chunks` against the float64 token recurrence; the control launches chunks alone.
 const std = @import("std");
 const cuda = @import("cuda");
 const check_gpu = @import("check.zig");
@@ -19,10 +15,7 @@ const width = 8192;
 // delta_fused.cuh's smem_bytes: six BF16 tiles and five scalars a row.
 const smem = 98304 + 5 * chunk * 4;
 const u = c.unit(.bf16);
-/// BF16 steps of the row's scale an output may move by before the norm's own roundings: Q, K and their decayed and
-/// beta-weighted forms, the two pairwise products and their decay, the solve's BF16 keys, the BF16 state, the read
-/// and its correction, the two state products and their sum (about a dozen roundings), with room for the carry.
-/// The served shapes use about 6.
+/// BF16 steps of the row's scale an output may move before the norm (about a dozen roundings; served shapes use ~6).
 const budget = 16;
 
 const served = blk: {
@@ -116,8 +109,7 @@ pub const Case = struct {
         return self.rig.input(std.mem.sliceAsBytes(bits));
     }
 
-    // A value, a key and a query column go non-finite (the query only for its own rows), the betas and decays get
-    // infinities that stay finite, and one gate row holds NaN and both infinities.
+    // Non-finite value, key and query columns, infinite betas and decays that stay finite, a NaN and ±Inf gate row.
     fn plant(self: *Case) void {
         const nan = std.math.nan(f32);
         const inf = std.math.inf(f32);
@@ -135,8 +127,7 @@ pub const Case = struct {
         self.z[(11 * heads + 2) * dim] = -inf;
     }
 
-    // One token: one-hot query and key, so the output is the value row 2^14, 8, ..., 8 through the norm; FP16 squares
-    // overflow. Beta and the gate saturate to 1 and the decay underflows to 0.
+    // One token, one-hot query and key: output = value row 2^14, 8, ... (FP16 squares overflow); saturated gates.
     fn stress(self: *Case) void {
         @memset(self.packed_, 0);
         for (0..16) |kh| {
@@ -228,9 +219,7 @@ pub const Case = struct {
         for (x) |*v| v.* *= inv;
     }
 
-    /// The token recurrence for value head `hd` in float64: S <- exp(g) S, u = beta (v - S^T k), S += k u^T, y = S^T q,
-    /// then RMS norm, weight and sigmoid(z). Writes the head's outputs and their allowances token by token; returns
-    /// the first token of the chunk where a key, value, beta or decay first goes non-finite (n when none does).
+    /// Head `hd`'s float64 recurrence and gated norm with allowances; returns the first non-finite chunk start (or n).
     fn head(self: *const Case, hd: usize, state: []f64, want: []f64, allow: []f64) usize {
         const n = self.n;
         const kh = hd / 2;

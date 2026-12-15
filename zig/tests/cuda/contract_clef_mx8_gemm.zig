@@ -1,5 +1,4 @@
-//! Clef-2's fast-tier routed expert products on SM121's block-scaled tensor cores: MXFP8 activations against MXFP8
-//! (or MXFP4) weight tiles, a device tile list of 256-row tiles, BF16 rows out or (gated) SwiGLU written as MXFP8.
+//! Clef-2's fast-tier MX expert GEMMs on SM121: 256-row tiles, BF16 rows out or (gated) SwiGLU written as MXFP8.
 const std = @import("std");
 const cuda = @import("cuda");
 const gpu_check = @import("check.zig");
@@ -9,14 +8,12 @@ const g = contract.gates;
 const common = @import("contract_clef_common.zig");
 const mx = @import("contract_clef_mx8.zig");
 
-/// Each m16n8k32 MMA adds 32 block-scaled products to the FP32 accumulator: up to 31 roundings inside it (its
-/// internal order is the hardware's), then one per K/32 step.
+/// Each m16n8k32 MMA adds 32 products in the hardware's order (up to 31 roundings), then one rounding per K/32 step.
 fn depth(s: c.Shape) usize {
     return s.k / 32 + 31;
 }
 
-/// Dynamic shared bytes of Shape<256, W4>::SMEM: three stages of 256 A rows and 128 B rows (80 bytes a row, 48 for
-/// MXFP4), plus two slots of scale words.
+/// Shape<256, W4>::SMEM: three stages of 256 A and 128 B rows (80 bytes a row, 48 for MXFP4) and two scale slots.
 fn smem(w4: bool) u32 {
     return 3 * (256 * 80 + 128 * @as(u32, if (w4) 48 else 80)) + 2 * (256 + 128) * 4;
 }
@@ -78,8 +75,7 @@ pub const Case = struct {
         const name: []const u8 = switch (self.which) {
             inline else => |op| if (self.control) "control clef_cuda mx8." ++ @tagName(op) ++ " one column tile short" else "clef_cuda mx8." ++ @tagName(op),
         };
-        // Down: K 512 to N 2048. Up: K 2048 to 1024 interleaved gate and up rows. Rows: 1 to 300 for one expert,
-        // then 256 for a second and the rest for a third (whose ids sit apart in the weights).
+        // Down K 512 -> N 2048, up K 2048 -> 1024 gate/up rows; rows: one expert 1-300, then 256, then a third.
         return .{
             .name = name,
             .accum = .f32,
@@ -207,11 +203,7 @@ pub const Case = struct {
         }
     }
 
-    /// Gate 4: integer products. A's values are 32 m (m 9 to 14) at scale 2^0, the weights m' (E4M3 32 m', E2M1 2 to
-    /// 6) at one scale. K's second half repeats the first rotated by one input with the weights negated, so no
-    /// order's roundings cancel in pairs, and A's copy of input 0 is 32 smaller: each sum is 32 times its row's first
-    /// weight. Gate rows keep both halves positive instead: a large sum, so no accumulator's silu(gate) is near 0.
-    /// The weights' scale puts each lane's partial past FP16's range.
+    /// Gate 4: integer products; a rotated, negated second half makes each sum 32x its first weight (gate: positive).
     fn stress(self: *Case, acodes: []u8, ascales: []u8, codes: []u8, scales: []u8) void {
         const k = self.k;
         const half = k / 2;
@@ -350,8 +342,7 @@ pub const Case = struct {
             for (want, mag, 0..) |w, m, i| if (!(@abs(c.read(.bf16, out, i) - w) <= c.bound(self.spec(), shape, w, m))) return "output leaves its float64 bound";
             return null;
         }
-        // Each 32-output block: its scale by the rule from an amax within the sums' error of float64's, and each
-        // decoded value within that scale's E4M3 rounding of float64's SwiGLU, plus the sums' and the ops' error.
+        // Each 32-output block: its scale from a near-float64 amax, each value within E4M3 rounding of float64 SwiGLU.
         const scales = out[total * 4 + total ..];
         const unit = c.gamma(@floatFromInt(depth(shape)), 0x1p-24);
         const err = try self.arena.allocator().alloc(f64, 32);
