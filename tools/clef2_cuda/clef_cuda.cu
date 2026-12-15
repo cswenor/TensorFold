@@ -161,7 +161,7 @@ struct Model {
             };
             project("attn_hyper_connection.","a");
             if(layer%4==3)attention(c,w,x,b,n,fast&2,first_row(),rows());
-            else if(fast&4)delta_fused(c,w,x,b,n,first_row(),rows());
+            else if(fast&4)delta_fused(c,w,x,b,n,first_row(),rows(),sharded?&shards:nullptr);
             else delta(c,w,x,b,n,first_row(),rows());
             c.rewind(start);
             show(layer,"b",b,2048,false);

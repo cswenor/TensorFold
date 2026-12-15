@@ -171,10 +171,12 @@ struct Ctx {
             CUDA_TRY(cudaMemcpy2DAsync(bytes+blocks[r].row*pitch+blocks[r].col,pitch,parts[r],blocks[r].width,
                                        blocks[r].width,blocks[r].rows,cudaMemcpyDeviceToDevice));
     }
-    void linear(const B* x,const B* weight,B* out,int m,int n,int k){
+    // out = x weight^T (m x k by n x k). Row strides default to dense rows; a token split's head shares pass the
+    // full matrices' strides to read or write a band of columns in place.
+    void linear(const B* x,const B* weight,B* out,int m,int n,int k,int ldx=0,int ldw=0,int ldo=0){
         const float alpha=1, beta=0;
         BLAS_TRY(cublasGemmEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,n,m,k,&alpha,
-            weight,CUDA_R_16BF,k,x,CUDA_R_16BF,k,&beta,out,CUDA_R_16BF,n,
+            weight,CUDA_R_16BF,ldw?ldw:k,x,CUDA_R_16BF,ldx?ldx:k,&beta,out,CUDA_R_16BF,ldo?ldo:n,
             CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 };
