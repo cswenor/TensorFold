@@ -213,7 +213,9 @@ continues to use its existing packed layout. Its attention chunks launch only th
 mixer RMS runs a warp per item, and the host tables are prefaulted after binding, all bit for bit
 ([receipt](receipts/clef2-gb10/README.md#exact-attention-chunks-warp-mixer-rms-and-resident-host-tables)). At `--tp 2` one record runs on
 two GB10s: the routed experts, attention KV groups and gated-delta heads split between the ranks, bit for bit, 1.24–1.54×
-faster ([receipt](receipts/clef2-gb10/README.md#two-ranks-one-record-split-across-two-dgx-sparks)).
+faster ([receipt](receipts/clef2-gb10/README.md#two-ranks-one-record-split-across-two-dgx-sparks)). The opt-in fast tier splits
+at `--tp 2|4` by tokens, 1.31–1.43× on two GB10s and 1.62–1.80× on four, or byte for byte with
+`TF_CLEF_FAST_EXACT_SPLIT=1` ([receipt](receipts/clef2-gb10/README.md#the-fast-tier-on-two-and-four-ranks)).
 
 | Optimization | q27 | lfm2 | llama | step5 |
 | --- | --- | --- | --- | --- |

@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- Qwen4 CUDA splits Clef-2 decisions over `--tp 4` as well as 2, and runs the opt-in fast tier split: by tokens (1.31–1.43× on two DGX Sparks, 1.62–1.80× on four), or byte-identical to one GPU with `TF_CLEF_FAST_EXACT_SPLIT=1`. `TF_CUDA_PEER_RING=1` admits a switchless ring of one-GPU nodes on collective echoes.
+
 - Qwen4 CUDA splits each Clef-2 decision across two GPUs with `--tp 2` (one process each, over NCCL): routed experts, attention KV groups and gated-delta heads, with bit-identical replies; 1.24–1.54× faster on two DGX Sparks.
 
 - **mlx_tf TFQ loader hardening:** Guard fusion arithmetic overflows, table bounds/alignment, shard spans, and OOM mmap cleanup.

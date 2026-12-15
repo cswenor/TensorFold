@@ -322,3 +322,73 @@ would cost the bit-for-bit match.
 |---|---|
 | Serving executable | `f1675a7b2ad6e17814d94e9fe95e5a8659cac534976820e8c8357219aa4b9878` |
 | Mapped library | `ce75c9bf14f7a15cb9a32d0e26d1c0ac7f987036ea3f9b567768b0a6a30db531` |
+
+## The fast tier on two and four ranks
+
+`--tp 2` and `--tp 4` run the opt-in fast tier (`TF_CLEF_FAST_*`) split across GB10s, in one of two layouts.
+
+**The token split (default).** It follows vLLM's EP + HC-SP layout.
+
+- From layer 1 on, rank r owns rows [r·s, r·s + s), s = ceil(n/N), of every per-token buffer.
+- Hyper-connection mixes, output projections, the shared expert and the injects run on the rank's own rows.
+- Each block input is all-gathered.
+- Each rank runs its share of the routed experts (MXFP8 or MXFP4) for every row and reduces them into BF16 partial
+  sums; a reduce-scatter returns each rank its own rows.
+- The gated delta-net runs by heads: column bands of the in-projections, the recurrence for the rank's heads, a slice
+  of the output projection, then a reduce-scatter.
+- Attention runs the flash kernel by KV group (and, at four ranks, query tiles).
+
+**The exact split (`TF_CLEF_FAST_EXACT_SPLIT=1`).** Every rank keeps every row. Experts, attention query tiles and
+the rows' owners are split, and the ranks gather routed rows and attention columns. It returns exactly the single-rank
+fast tier's bytes, and it is slower than one GB10, because the routed rows (16 KB a token a layer) outweigh the MXFP8
+expert GEMMs.
+
+### Setup
+
+The same DGX Sparks, OS, driver and CUDA as above.
+
+- **Two ranks:** `skiron` and `kaikias` on one cable, as in the previous section.
+- **Four ranks:** `skiron`, `apeliotes`, `lips` and `kaikias`, cabled in a ring with no switch. Each node's two
+  ConnectX-7 ports face its two neighbours, on per-cable /24s.
+  - Stock NCCL cannot drive this: with one GPU a node it sends on the receive-side NIC. These runs use NCCL 2.30.7
+    with a three-line patch to `ncclTopoGetNetDev` (opt-in `NCCL_RING_SEND_OUT_NIC=1`: with one GPU a node the send
+    side uses the graph channel's out NIC), and per-host ring graph files (receive on the port facing the previous
+    rank, send on the port facing the next).
+  - `TF_CUDA_PEER_RING=1` admits the communicator on its collective echoes (point-to-point can't cross the ring).
+
+```sh
+# every rank: same build, checkpoint path and owner-only key file; ranks 3, 2, 1, then 0 (it serves HTTP)
+export TF_QWEN4_FAST_PROJ=1 TF_CLEF_FAST_EXPERTS=1 TF_CLEF_FAST_ATTENTION=1 TF_CLEF_FAST_DELTA=1 TF_CLEF_FAST_MIX=1
+export TF_RANK_SECRET_FILE=$PWD/rank.key NCCL_IB_GID_INDEX=3 NCCL_MAX_NCHANNELS=4
+# four ranks on the ring:
+export TF_NCCL_LIB=/path/to/patched/libnccl.so.2 TF_CUDA_PEER_RING=1 NCCL_RING_SEND_OUT_NIC=1
+export NCCL_SOCKET_IFNAME=<LAN interface> NCCL_IB_HCA=rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1
+export NCCL_IB_MERGE_NICS=0 NCCL_ALGO=Ring NCCL_MIN_NCHANNELS=4 NCCL_GRAPH_FILE=/path/to/graph-$(hostname)-c4.xml
+zig-out/native/bin/tensorfold-native serve ~/clef2-bf16/clef-2 --name Cloudflare/clef-2 --backend cuda \
+  --host 127.0.0.1 --port 8888 --no-drafts --parallel 1 --no-update-check --tp 4 --rank R --master RANK0_LAN_ADDR
+```
+
+### Checks
+
+- Fast tier off: `clef_replay.py` matches all three ordered reply hashes at one, two and four ranks.
+- Exact split: two and four ranks give the single-rank fast tier's hashes (`2d405c85…`, `00c28f72…`, `428d93d7…`), and 206 further requests (246 choice questions) of our own return the same probabilities as one rank).
+- Token split: not byte-identical to one rank (the expert partial sums add in another order, and cuBLAS rounds a rank's rows by their own row count). Against the pinned reference: mean KL 0.0032 / 0.0045 / 0.0050 (two ranks) and 0.0037 / 0.0036 / 0.0044 (four) against 0.0023 / 0.0067 / 0.0070 on one rank, 2 and 5 top changes against 6. Run to run and across restarts the ordered reply hashes repeat.
+
+### Matched runs
+
+`clef_time.py --reps 3` (medians of three passes after a warm-up), same build, one configuration after another:
+
+| Input tokens | One rank | Two ranks | Four ranks | 2 vs 1 | 4 vs 1 |
+|---:|---:|---:|---:|---:|---:|
+| 258 | 0.1567 | 0.1093 | 0.0871 | 1.43× | 1.80× |
+| 1690 | 0.3772 | 0.2742 | 0.2194 | 1.38× | 1.72× |
+| 2048 | 0.4260 | 0.3122 | 0.2530 | 1.36× | 1.68× |
+| 2051 | 0.4266 | 0.3061 | 0.2413 | 1.39× | 1.77× |
+| 8192 | 1.4853 | 1.1355 | 0.9179 | 1.31× | 1.62× |
+
+`clef_time.py --sweep` (96 records, 46,687 tokens): 5.15 decisions/s on one rank, 7.23 on two, 9.07 on four. The
+exact split is slower than one rank (3,357 tokens: 0.705 s on two, 0.783 s on four, against 0.660 s).
+
+On rank 0 at 3,357 tokens, NCCL with nothing else running is 17% of the decision on two ranks and 31% on four. The
+in-projections of attention, the router and the delta recurrence (one block a head, the same time on any number of
+heads) still run on every rank: about 125 ms of the 245 ms of compute at four ranks.
