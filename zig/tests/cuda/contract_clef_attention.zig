@@ -260,8 +260,9 @@ pub const Case = struct {
             if (self.fill == .stress) @memset(qg, 0);
             p[2] = try self.rig.input(std.mem.sliceAsBytes(self.running));
             p[3] = try self.rig.input(std.mem.sliceAsBytes(qg));
+            // A middle chunk keeps the running sums and finishes the positions whose last keys it holds.
             p[4] = if (self.start + 128 < n) try self.rig.output(self.running.len * 4) else try self.rig.scratch(self.running.len * 4);
-            p[5] = if (self.start + 128 < n) try self.rig.scratch(self.running.len * 2) else try self.rig.output(self.running.len * 2);
+            p[5] = try self.rig.output(self.running.len * 2);
         }
     }
 
@@ -272,6 +273,7 @@ pub const Case = struct {
         const len: i32 = @intCast(n);
         const start: i32 = @intCast(self.start);
         const omit: usize = @intFromBool(self.control);
+        const active = n - self.start;
         const r = &self.rig;
         switch (self.which) {
             .rotary => try launch(r, self.func, (n + 7) / 8 - omit, 1, 256, .{ p[0], len }),
@@ -280,15 +282,15 @@ pub const Case = struct {
             .select_groups => try launch(r, self.func, n - omit, 1, 256, .{ p[0], p[1], @as(i32, @intCast(groups)) }),
             .softmax => {
                 try common.copy(r, p[3], p[1], self.prev.len * 4);
-                try launch(r, self.func, n - omit, 1, 256, .{ p[0], p[2], p[4], p[3], len, start });
+                try launch(r, self.func, active - omit, 1, 256, .{ p[0], p[2], p[4], p[3], len, start });
             },
             .combine => {
                 try common.copy(r, p[4], p[2], self.running.len * 4);
-                try launch(r, self.func, 16 * n - omit, 1, 256, .{ p[0], p[1], p[4], p[3], p[5], len, start });
+                try launch(r, self.func, 16 * active - omit, 1, 256, .{ p[0], p[1], p[4], p[3], p[5], len, start });
             },
             .tile_mma_score, .tile_mma_value => {
                 const per: usize = if (self.which == .tile_mma_score) 2 else 4;
-                try launch(r, self.func, n * per - omit, 2, 128, .{ p[0], p[1], p[2], len, start });
+                try launch(r, self.func, active * per - omit, 2, 128, .{ p[0], p[1], p[2], len, start });
             },
         }
     }
@@ -301,7 +303,8 @@ pub const Case = struct {
             .index_vectors => n * 512 + (n + 3) / 4 * 128,
             .select_groups => n * ((n + 3) / 4),
             .softmax => n * 16 * 4,
-            .combine, .tile_mma_value => n * 4096,
+            .combine => n * 4096 * (if (self.start + 128 < n) @as(usize, 2) else 1),
+            .tile_mma_value => n * 4096,
             .tile_mma_score => n * 2048,
         };
     }
@@ -391,7 +394,7 @@ pub const Case = struct {
             const col = i % width;
             const b = row / (n * 8);
             if (row / 8 % n < self.start) {
-                v.* = 0;
+                v.* = std.math.nan(f64);
                 continue;
             }
             var sum: f64 = 0;
@@ -415,6 +418,13 @@ pub const Case = struct {
         const n = self.n;
         for (0..16 * n) |row| {
             const pos = row / 8 % n;
+            if (pos < self.start) {
+                for (0..4) |j| out[row * 4 + j] = self.prev[row * 4 + j];
+                if (probs) |bytes| for (0..128) |j| {
+                    if (!std.math.isNan(c.read(.bf16, bytes, row * 128 + j))) return false;
+                };
+                continue;
+            }
             const full = (pos + 1) / 4;
             const old_max: f64 = if (self.start == 0) -std.math.inf(f64) else self.prev[row * 4];
             var peak = old_max;
@@ -440,21 +450,29 @@ pub const Case = struct {
         return true;
     }
 
+    // Positions before the chunk are untouched; in a middle chunk those whose last keys it holds finish there.
     fn combine(self: *Case, out: []f64, acc: c.Accum, order: g.Order) void {
         const n = self.n;
+        const middle = self.start + 128 < n;
+        const y = if (middle) out[n * 4096 ..] else out;
+        @memset(y, std.math.nan(f64));
         for (self.floats, 0..) |v, i| {
             const row = i / 256;
+            const pos = row / 8 % n;
+            if (middle) out[i] = self.running[i];
+            if (pos < self.start) continue;
             const prev = self.prev[row * 4 ..][0..4];
             const old: f64 = if (self.start == 0) 0 else @as(f64, prev[3]) * self.running[i];
-            if (self.start + 128 < n) {
+            if (middle and pos >= self.start + 128) {
                 out[i] = old + v;
-            } else {
-                const x = ct.rows.sumIn(acc, order, &.{ @as(f64, prev[2]) * v, old });
-                const head = row / (n * 8) * 8 + row % 8;
-                const dst = (row / 8 % n) * 16 + head;
-                const gate: f64 = c.fromBf16(self.inputs[0][dst * 512 + 256 + i % 256]);
-                out[dst * 256 + i % 256] = bf(bf(x) * bf(1.0 / (1.0 + @exp(-gate))));
+                continue;
             }
+            const inv: f32 = 1.0 / prev[1];
+            const x = if (middle) (old + v) * inv else ct.rows.sumIn(acc, order, &.{ @as(f64, prev[2]) * v, old });
+            const head = row / (n * 8) * 8 + row % 8;
+            const dst = pos * 16 + head;
+            const gate: f64 = c.fromBf16(self.inputs[0][dst * 512 + 256 + i % 256]);
+            y[dst * 256 + i % 256] = bf(bf(x) * bf(1.0 / (1.0 + @exp(-gate))));
         }
     }
 
@@ -507,9 +525,10 @@ pub const Case = struct {
         if (self.which == .softmax) {
             if (!self.softmax(want, .none, .sequential, bytes[want.len * 4 ..])) return "incorrect masked BF16 exponential";
         } else self.evaluate(want, .none, .sequential);
-        const elem: c.Elem = if (self.which == .combine and self.start + 128 < self.n) .f32 else self.kernel().spec.out;
+        const middle = self.which == .combine and self.start + 128 < self.n;
+        const half = want.len / 2;
         for (want, 0..) |v, i| {
-            const got = c.read(elem, bytes, i);
+            const got = if (!middle) c.read(self.kernel().spec.out, bytes, i) else if (i < half) c.read(.f32, bytes, i) else c.read(.bf16, bytes[half * 4 ..], i - half);
             const allowance: f64 = switch (self.which) {
                 // BF16 store, FP32 frequency and angle, then sin/cos.
                 .rotary => @abs(v) * 0x1p-8 + 0x1p-22 * (1 + number(i / 64) * std.math.pow(f64, 1e7, -number(i % 64 / 2) / 32)),
