@@ -23,6 +23,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 - Clef-2 CUDA prefill reads stacked BF16 expert weights directly, avoiding repeated unpacking on each decision (#7947).
 
+- Clef-2 CUDA decisions run attention chunks over the positions with keys left, reduce the mixer RMS a warp per item and prefault the host tables after binding, with bit-identical replies (#8149).
+
 - Add opt-in CUDA device-resident token feedback and 2-slot decode input ring scaffolding (`TF_X_DECODE_FEEDBACK`, default off, strict refusal while unwired).
 
 
