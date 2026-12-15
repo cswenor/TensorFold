@@ -327,6 +327,23 @@ __global__ void reduce(const B* routed, const B* weights, const int* position,
     const float sum = round_bf(acc[0]+acc[1]+acc[2]+acc[3]);
     out[i] = sum + round_bf(sigmoid(f(gate[row])) * f(shared[i]));
 }
+
+// The fast tier's token split: one rank's share of reduce for every row, the weighted rows of experts [lo, hi) only
+// (each BF16 product, summed in FP32 in slot order), plus the gated shared expert for rows [own, own + owned) (shared
+// and gate hold just those rows), rounded once to BF16. The ranks' shares summed (a BF16 reduce-scatter) make
+// reduce's result up to the order of the additions and the rounding of each share.
+__global__ void reduce_part(const B* routed, const B* weights, const int* position, const int* ids, int lo, int hi,
+                            const B* shared, const B* gate, int own, int owned, B* out) {
+    const int i=blockIdx.x*256+threadIdx.x, row=i/2048, col=i%2048;
+    float acc=0;
+    #pragma unroll
+    for(int j=0; j<8; ++j) {
+        const int pair=row*8+j, e=ids[pair];
+        if(e>=lo && e<hi) acc+=round_bf(f(routed[position[pair]*2048+col])*f(weights[pair]));
+    }
+    if(row>=own && row<own+owned) acc+=round_bf(sigmoid(f(gate[row-own]))*f(shared[(row-own)*2048+col]));
+    out[i]=__float2bfloat16_rn(acc);
+}
 } // namespace expert_detail
 
 // `pending`, when given, is the previous block's output still to be injected into h (see inject_normalize).

@@ -31,6 +31,7 @@ const entries = [_]Entry{
     .{ .name = "expert.combine_fused_f32", .symbol = "_ZN4clef13expert_detail13combine_fusedIfEEvPK13__nv_bfloat16PKfS6_S4_PT_b", .threads = 256, .regs = 22 },
     .{ .name = "expert.reduce_f32", .symbol = "_ZN4clef13expert_detail6reduceIfEEvPK13__nv_bfloat16S4_PKiS4_S4_PT_", .threads = 256, .regs = 36 },
     .{ .name = "expert.reduce_bf16", .symbol = "_ZN4clef13expert_detail6reduceI13__nv_bfloat16EEvPKS2_S4_PKiS4_S4_PT_", .threads = 256, .regs = 36 },
+    .{ .name = "expert.reduce_part", .symbol = "_ZN4clef13expert_detail11reduce_partEPK13__nv_bfloat16S3_PKiS5_iiS3_S3_iiPS1_", .threads = 256, .regs = 36 },
     .{ .name = "delta.decay", .symbol = "_ZN4clef12delta_detail5decayEPK13__nv_bfloat16S3_S3_Pfii", .threads = 64, .regs = 16, .static = 1024 },
     .{ .name = "delta.prepare", .symbol = "_ZN4clef12delta_detail7prepareEPK13__nv_bfloat16S3_S3_PKfPS1_S6_S6_S6_S6_PfS7_ii", .threads = 128, .regs = 51 },
     .{ .name = "delta.triangular", .symbol = "_ZN4clef12delta_detail10triangularEPK13__nv_bfloat16PS1_PKfPfS7_S7_PS6_PS7_", .threads = 256, .regs = 18 },

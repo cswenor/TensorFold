@@ -491,9 +491,10 @@ static inline void fused_delta(Ctx& c, const Weights& w, const B* packed, B* z, 
     CUDA_TRY(cudaGetLastError());
 }
 
-// Drop-in for delta(): same projections and out_proj, fused chunk recurrence. A rank split runs it whole on every
-// rank: one block walks each head's chunks in turn, so fewer heads a rank would not finish sooner.
-static inline void delta_fused(Ctx& c, const Weights& w, const B* x, B* out, int n) {
+// Drop-in for delta(): same projections and out_proj, fused chunk recurrence. The exact split runs it whole on every
+// rank: one block walks each head's chunks in turn, so fewer heads a rank would not finish sooner. The output
+// projection writes rows [out_row, out_row + out_rows) only (a token split's own rows; all n by default).
+static inline void delta_fused(Ctx& c, const Weights& w, const B* x, B* out, int n, int out_row = 0, int out_rows = -1) {
     B *packed = c.alloc<B>(size_t(n) * 8192), *z = c.alloc<B>(size_t(n) * 4096);
     B *b = c.alloc<B>(size_t(n) * 32), *a = c.alloc<B>(size_t(n) * 32);
     c.linear(x, w("linear_attn.in_proj_qkv.weight"), packed, n, 8192, 2048);
@@ -501,6 +502,8 @@ static inline void delta_fused(Ctx& c, const Weights& w, const B* x, B* out, int
     c.linear(x, w("linear_attn.in_proj_b.weight"), b, n, 32, 2048);
     c.linear(x, w("linear_attn.in_proj_a.weight"), a, n, 32, 2048);
     fused_delta(c, w, packed, z, b, a, n);
-    c.linear(z, w("linear_attn.out_proj.weight"), out, n, 2048, 4096);
+    if (out_rows < 0) out_rows = n;
+    c.linear(z + size_t(out_row) * 4096, w("linear_attn.out_proj.weight"), out + size_t(out_row) * 2048, out_rows, 2048,
+             4096);
 }
 } // namespace clef
