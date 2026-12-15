@@ -1,6 +1,7 @@
 #pragma once
 #include "experts.cuh"
 #include <cuda_fp8.h>
+#include <cuda_fp4.h>
 #include <cub/block/block_scan.cuh>
 #include <type_traits>
 
@@ -23,8 +24,17 @@ __host__ __device__ inline size_t tile_value(int row, int k, int K) {
 __host__ __device__ inline size_t tile_scale(int row, int k, int K) {
     return ((size_t(row / 128) * (K / 128) + k / 128) * 128 + row % 128) * 4 + (k % 128) / 32;
 }
+// MXFP4 weights (E2M1, same scales) pack two values a byte: [N/128][K/64][128][32], each 16-byte run of a row
+// holding 32 inputs as four words, word t = inputs 4t..4t+3 then 16+4t..16+4t+3, one 4-bit code a nibble, so
+// that lane t of a quad reads exactly its two fragment registers' values with one 32-bit load.
+__host__ __device__ inline size_t tile_value4(int row, int k, int K, int& shift) {
+    const int kk = k % 32, word = kk % 16 / 4, nib = kk % 4 + (kk >= 16 ? 4 : 0);
+    shift = 4 * (nib % 2);
+    return ((size_t(row / 128) * (K / BK) + k / BK) * 128 + row % 128) * (BK / 2) + (k % BK) / 32 * 16 + word * 4 + nib / 2;
+}
 struct Experts {
     Matrix up, down;  // up rows interleave gate and up: row 2j is gate j, row 2j+1 is up j
+    bool w4 = false;  // MXFP4 weights instead of MXFP8
 };
 
 // The smallest power of two that brings amax within E4M3's 448, as a UE8M0 byte.
@@ -57,6 +67,55 @@ __global__ void quantize(const B* src, uint8_t* values, uint8_t* scales, int row
     const int col = blk * 32 + lane;
     values[tiled ? tile_value(row, col, k) : size_t(row) * k + col] = __nv_cvt_float_to_fp8(q, __NV_SATFINITE, __NV_E4M3);
     if (lane == 0) scales[tiled ? tile_scale(row, col, k) : size_t(row) * blocks + blk] = uint8_t(e);
+}
+
+// As quantize, to E2M1 for the weight tiles: of the two power-of-two scales around amax / 6, the one with the
+// smaller squared error over the block (the larger one never clips; the smaller one may, to the E2M1 maximum 6).
+// E2M1 code to value: 0, 0.5, 1, 1.5, 2, 3, 4, 6 and their negatives.
+__device__ __forceinline__ float e2m1_value(unsigned code) {
+    const unsigned e = (code >> 1) & 3, m = code & 1;
+    const float mag = e ? ldexpf(1.0f + 0.5f * float(m), int(e) - 1) : 0.5f * float(m);
+    return code & 8 ? -mag : mag;
+}
+__global__ void quantize4(const B* src, uint8_t* values, uint8_t* scales, int rows, int k, bool interleave) {
+    const long item = (long(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+    const int lane = threadIdx.x % 32, blocks = k / 32;
+    if (item >= long(rows) * blocks) return;
+    const int row = int(item / blocks), blk = int(item % blocks);
+    int from = row;
+    if (interleave) {
+        const int half = rows / 2, r = row % rows, base = row - r;
+        from = base + (r % 2 ? half + r / 2 : r / 2);
+    }
+    const float x = __bfloat162float(src[size_t(from) * k + blk * 32 + lane]);
+    float amax = fabsf(x);
+    #pragma unroll
+    for (int d = 16; d; d /= 2) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
+    int e = 0;
+    if (amax > 0) {
+        int ex;
+        const float m = frexpf(amax / 6.0f, &ex);
+        if (m == 0.5f) ex -= 1;
+        e = min(254, max(2, ex + 127));
+    }
+    unsigned best = 0;
+    int chosen = e;
+    float best_err = INFINITY;
+    for (int cand = e; cand >= e - 1 && cand >= 1; --cand) {
+        const float mul = exp2f(float(127 - cand));
+        const unsigned code = __nv_cvt_float_to_fp4(x * mul, __NV_E2M1, cudaRoundNearest) & 15;
+        float err = x - e2m1_value(code) * exp2f(float(cand - 127));
+        err *= err;
+        #pragma unroll
+        for (int d = 16; d; d /= 2) err += __shfl_xor_sync(0xffffffffu, err, d);
+        if (err < best_err) { best_err = err; best = code; chosen = cand; }
+    }
+    const int col = blk * 32 + lane;
+    int shift;
+    const size_t at = tile_value4(row, col, k, shift);
+    const unsigned other = __shfl_xor_sync(0xffffffffu, best, 1);
+    if (shift == 0) values[at] = uint8_t(best | (other << 4));
+    if (lane == 0) scales[tile_scale(row, col, k)] = uint8_t(chosen);
 }
 
 // Prefix sums of the expert counts give each expert's first row and its run of BM-row tiles.
@@ -105,41 +164,48 @@ __device__ __forceinline__ void ldsm4(const void* p, uint32_t& r0, uint32_t& r1,
 }
 // Row r's scale comes from lane 4r (row r + 8 from lane 4r + 1), column c's from lane 4c; BYTE picks the byte of
 // each lane's 32-bit scale word.
-template<int BYTE>
+template<int BYTE, bool W4 = false>
 __device__ __forceinline__ void mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, uint32_t sa, uint32_t sb) {
-    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {%11, 0}, %12, {%11, 0};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "n"(BYTE), "r"(sb));
+    if constexpr (W4)
+        asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {%11, 0}, %12, {%11, 0};\n"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "n"(BYTE), "r"(sb));
+    else
+        asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {%11, 0}, %12, {%11, 0};\n"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "n"(BYTE), "r"(sb));
 }
 
 __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
 // Tile shapes: BM rows (one warp per 64 x 64 output block, two across), BN = 128 columns, BK = 64 inputs a stage.
 // A stage holds the A rows, the B rows, and each row's 32-bit scale word (which covers 128 inputs).
-template<int BM> struct Shape {
+template<int BM, bool W4 = false> struct Shape {
     static constexpr int WM = BM / 64, WN = BN / 64, THREADS = WM * WN * 32, STAGES = BM == 256 ? 3 : 4;
     // Scale words live in a two-slot ring beside the stages: one slot per 128 inputs, filled by its first stage.
-    static constexpr int ROWB = BK + 16, STAGE = (BM + BN) * ROWB, SCALES = (BM + BN) * 4, SMEM = STAGES * STAGE + 2 * SCALES;
+    static constexpr int BBK = W4 ? BK / 2 : BK, ROWB = BK + 16, ROWW = BBK + 16;
+    static constexpr int STAGE = BM * ROWB + BN * ROWW, SCALES = (BM + BN) * 4, SMEM = STAGES * STAGE + 2 * SCALES;
 };
 
 // One BM x 128 output tile of one expert. With `gated`, weight rows alternate gate and up, and the tile's
 // 64 SwiGLU outputs a row are written back as MXFP8 for the down projection; otherwise rows are stored in BF16.
-template<bool gated, int BM>
-__global__ void __launch_bounds__(Shape<BM>::THREADS) gemm(const uint8_t* __restrict__ A, const uint8_t* __restrict__ AS,
+template<bool gated, int BM, bool W4 = false>
+__global__ void __launch_bounds__(Shape<BM, W4>::THREADS) gemm(const uint8_t* __restrict__ A, const uint8_t* __restrict__ AS,
         const int* __restrict__ token, const Matrix W, const int4* __restrict__ tiles, const int* __restrict__ ntiles,
         int N, int K, uint8_t* __restrict__ Yq, uint8_t* __restrict__ YS, B* __restrict__ Y) {
-    using S = Shape<BM>;
-    constexpr int T = S::THREADS, MT = 4, NT = 8, ROWB = S::ROWB, CH = BK / 16, STAGES = S::STAGES;
-    constexpr int AR = BM * CH / T, BR = BN * CH / T;
-    static_assert(T == BM && AR * T == BM * CH && BR * T == BN * CH, "one A row a thread");
+    using S = Shape<BM, W4>;
+    constexpr int T = S::THREADS, MT = 4, NT = 8, ROWB = S::ROWB, ROWW = S::ROWW, CH = BK / 16, CHW = S::BBK / 16;
+    constexpr int STAGES = S::STAGES, AR = BM * CH / T, BR = BN * CHW / T;
+    static_assert(T == BM && AR * T == BM * CH && BR * T == BN * CHW, "one A row a thread");
     if (int(blockIdx.y) >= *ntiles) return;
     const int4 tile = tiles[blockIdx.y];
     const int e = tile.x, row0 = tile.y, count = tile.z, n0 = blockIdx.x * BN;
     extern __shared__ __align__(16) unsigned char smem[];
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, wm = warp / S::WN, wn = warp % S::WN;
     const int KB = K / 32;
-    const uint8_t* Wb = W.values + size_t(e) * N * K + size_t(n0 / 128) * (K / BK) * 128 * BK;
+    const uint8_t* Wb = W.values + (size_t(e) * N * K + size_t(n0 / 128) * K * 128) / (W4 ? 2 : 1);
     const uint8_t* Wsb = W.scales + size_t(e) * N * KB + size_t(n0 / 128) * (K / 128) * 128 * 4;
     const int chunk = tid % CH;
     // Source addresses and shared offsets are fixed for the whole tile; each stage only adds its K offset.
@@ -155,19 +221,19 @@ __global__ void __launch_bounds__(Shape<BM>::THREADS) gemm(const uint8_t* __rest
     const int srow = tid < count ? (token ? token[row0 + tid] : row0 + tid) : -1;
     const uint8_t* asp = AS + size_t(srow >= 0 ? srow : 0) * KB;
     const int asb = srow >= 0 ? 4 : 0;
-    const uint8_t* bp = Wb + (tid / CH) * BK + chunk * 16;
+    const uint8_t* bp = Wb + (tid / CHW) * S::BBK + (tid % CHW) * 16;
     const unsigned base = static_cast<unsigned>(__cvta_generic_to_shared(smem));
-    const unsigned soff = (tid / CH) * ROWB + chunk * 16;
+    const unsigned soff = (tid / CH) * ROWB + chunk * 16, woff = (tid / CHW) * ROWW + (tid % CHW) * 16;
     auto load = [&](int stage, int k0) {
-        const unsigned a = base + stage * S::STAGE + soff, b = a + BM * ROWB;
+        const unsigned a = base + stage * S::STAGE + soff, b = base + stage * S::STAGE + BM * ROWB + woff;
         const unsigned as = base + STAGES * S::STAGE + (k0 / 128 % 2) * S::SCALES, bs = as + BM * 4;
         #pragma unroll
         for (int t = 0; t < AR; ++t)
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(a + t * (T / CH) * ROWB), "l"(ap[t] + k0), "r"(abytes[t]));
-        const uint8_t* bk = bp + size_t(k0 / BK) * 128 * BK;
+        const uint8_t* bk = bp + size_t(k0 / BK) * 128 * S::BBK;
         #pragma unroll
         for (int t = 0; t < BR; ++t)
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(b + t * (T / CH) * ROWB), "l"(bk + t * (T / CH) * BK));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(b + t * (T / CHW) * ROWW), "l"(bk + t * (T / CHW) * S::BBK));
         if (k0 % 128 == 0) {
             asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(as + tid * 4), "l"(asp + k0 / 128 * 4), "r"(asb));
             // The weight tile's 128 scale words are contiguous: 32 threads copy 16 bytes each.
@@ -202,10 +268,21 @@ __global__ void __launch_bounds__(Shape<BM>::THREADS) gemm(const uint8_t* __rest
         #pragma unroll
         for (int k32 = 0; k32 < BK / 32; ++k32) {
             uint32_t b[NT][2];
-            #pragma unroll
-            for (int j = 0; j < NT; j += 2) {
-                const int r = wn * 64 + j * 8 + (lane % 8) + (lane / 16) * 8;
-                ldsm4(b_s + r * ROWB + k32 * 32 + ((lane / 8) % 2) * 16, b[j][0], b[j][1], b[j + 1][0], b[j + 1][1]);
+            if constexpr (W4) {
+                // One word holds this lane's eight codes; E2M1 operands sit in bits 5:2 of their byte.
+                #pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    const uint32_t w = *reinterpret_cast<const uint32_t*>(b_s + (wn * 64 + j * 8 + lane / 4) * ROWW + k32 * 16 + (lane % 4) * 4);
+                    const uint32_t lo = w & 0x0f0f0f0fu, hi = (w >> 4) & 0x0f0f0f0fu;
+                    b[j][0] = __byte_perm(lo, hi, 0x5140) << 2;
+                    b[j][1] = __byte_perm(lo, hi, 0x7362) << 2;
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < NT; j += 2) {
+                    const int r = wn * 64 + j * 8 + (lane % 8) + (lane / 16) * 8;
+                    ldsm4(b_s + r * ROWB + k32 * 32 + ((lane / 8) % 2) * 16, b[j][0], b[j][1], b[j + 1][0], b[j + 1][1]);
+                }
             }
             #pragma unroll
             for (int i = 0; i < MT; ++i) {
@@ -214,8 +291,8 @@ __global__ void __launch_bounds__(Shape<BM>::THREADS) gemm(const uint8_t* __rest
                 ldsm4(a_s + (wm * 64 + i * 16 + lane % 16) * ROWB + k32 * 32 + (lane / 16) * 16, a[0], a[1], a[2], a[3]);
                 #pragma unroll
                 for (int j = 0; j < NT; ++j) {
-                    if (k32 == 0) mma<SHIFT>(acc[i][j], a, b[j][0], b[j][1], sa[i], sb[j]);
-                    else mma<SHIFT + 1>(acc[i][j], a, b[j][0], b[j][1], sa[i], sb[j]);
+                    if (k32 == 0) mma<SHIFT, W4>(acc[i][j], a, b[j][0], b[j][1], sa[i], sb[j]);
+                    else mma<SHIFT + 1, W4>(acc[i][j], a, b[j][0], b[j][1], sa[i], sb[j]);
                 }
             }
         }
@@ -282,22 +359,22 @@ __global__ void __launch_bounds__(Shape<BM>::THREADS) gemm(const uint8_t* __rest
     }
 }
 
-template<bool gated, int BM = 256> inline void launch(const uint8_t* a, const uint8_t* as, const int* token, const Matrix& w,
+template<bool gated, int BM = 256, bool W4 = false> inline void launch(const uint8_t* a, const uint8_t* as, const int* token, const Matrix& w,
                                         const int4* tiles, const int* ntiles, int max_tiles, int N, int K,
                                         uint8_t* yq, uint8_t* ys, B* y) {
-    using S = Shape<BM>;
+    using S = Shape<BM, W4>;
     static bool ready = false;
     if (!ready) {
-        CUDA_TRY(cudaFuncSetAttribute(gemm<gated, BM>, cudaFuncAttributeMaxDynamicSharedMemorySize, S::SMEM));
+        CUDA_TRY(cudaFuncSetAttribute(gemm<gated, BM, W4>, cudaFuncAttributeMaxDynamicSharedMemorySize, S::SMEM));
         ready = true;
     }
-    gemm<gated, BM><<<dim3(N / BN, max_tiles), S::THREADS, S::SMEM>>>(a, as, token, w, tiles, ntiles, N, K, yq, ys, y);
+    gemm<gated, BM, W4><<<dim3(N / BN, max_tiles), S::THREADS, S::SMEM>>>(a, as, token, w, tiles, ntiles, N, K, yq, ys, y);
 }
 } // namespace mx8
 
 // Quantize one expert matrix set [256][rows][k] (row-major, or the engine's packed 32 x 32 tiles) into `out`.
-inline void mx8_prepare(const B* src, bool packed, int rows, int k, bool interleave, mx8::Matrix& out) {
-    const size_t values = size_t(256) * rows * k, scales = values / 32;
+inline void mx8_prepare(const B* src, bool packed, int rows, int k, bool interleave, mx8::Matrix& out, bool w4 = false) {
+    const size_t scales = size_t(256) * rows * k / 32, values = size_t(256) * rows * k / (w4 ? 2 : 1);
     CUDA_TRY(cudaMalloc(&out.values, values));
     CUDA_TRY(cudaMalloc(&out.scales, scales));
     B* plain = nullptr;
@@ -309,7 +386,8 @@ inline void mx8_prepare(const B* src, bool packed, int rows, int k, bool interle
             from = plain;
         }
         const long warps = long(rows) * (k / 32);
-        mx8::quantize<<<(warps + 7) / 8, 256>>>(from, out.values + size_t(e) * rows * k, out.scales + size_t(e) * rows * (k / 32), rows, k, interleave, true);
+        if (w4) mx8::quantize4<<<(warps + 7) / 8, 256>>>(from, out.values + size_t(e) * rows * k / 2, out.scales + size_t(e) * rows * (k / 32), rows, k, interleave);
+        else mx8::quantize<<<(warps + 7) / 8, 256>>>(from, out.values + size_t(e) * rows * k, out.scales + size_t(e) * rows * (k / 32), rows, k, interleave, true);
     }
     CUDA_TRY(cudaGetLastError());
     CUDA_TRY(cudaDeviceSynchronize());
@@ -355,8 +433,10 @@ inline void moe_mx8(Ctx& c, const Weights& w, const mx8::Experts& ex8, const B* 
     auto* act = c.alloc<uint8_t>(size_t(pairs) * 512);
     auto* act_s = c.alloc<uint8_t>(size_t(pairs) * 16);
     auto* rows = c.alloc<B>(size_t(pairs) * 2048);
-    mx8::launch<true>(xq, xs, token, ex8.up, tiles, ntiles, max_tiles, 1024, 2048, act, act_s, nullptr);
-    mx8::launch<false>(act, act_s, nullptr, ex8.down, tiles, ntiles, max_tiles, 2048, 512, nullptr, nullptr, rows);
+    if (ex8.w4) mx8::launch<true, mx8::ROUTED_BM, true>(xq, xs, token, ex8.up, tiles, ntiles, max_tiles, 1024, 2048, act, act_s, nullptr);
+    else mx8::launch<true>(xq, xs, token, ex8.up, tiles, ntiles, max_tiles, 1024, 2048, act, act_s, nullptr);
+    if (ex8.w4) mx8::launch<false, mx8::ROUTED_BM, true>(act, act_s, nullptr, ex8.down, tiles, ntiles, max_tiles, 2048, 512, nullptr, nullptr, rows);
+    else mx8::launch<false>(act, act_s, nullptr, ex8.down, tiles, ntiles, max_tiles, 2048, 512, nullptr, nullptr, rows);
     ex::reduce<<<n * 8, 256>>>(rows, weights, position, shared, gate, out);
     CUDA_TRY(cudaGetLastError());
 }

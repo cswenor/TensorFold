@@ -50,7 +50,7 @@ struct Model {
     bool busy=false;
     // Opt-in fast tier (clef_configure): bit 0 runs the routed experts in MXFP8 from the library's own copies,
     // bit 1 the fused flash attention, bit 2 the one-launch gated delta-net recurrence, bit 3 the mixes' inject
-    // coefficients inside their normalization.
+    // coefficients inside their normalization; bit 4 (with bit 0) stores the routed experts as MXFP4.
     uint32_t fast=0;
     std::vector<mx8::Experts> mx8=std::vector<mx8::Experts>(40);
     int* error=nullptr;
@@ -214,10 +214,10 @@ extern "C" int clef_finish_bind(Model* m) noexcept{
 }
 extern "C" void clef_clear(Model* m) noexcept{if(m)m->clear();}
 // Choose the opt-in fast tier before binding; 0 keeps the exact path. Bit 0: MXFP8 routed experts; bit 1: flash attention;
-// bit 2: fused gated delta-net; bit 3: inject coefficients inside the mix normalization.
+// bit 2: fused gated delta-net; bit 3: inject coefficients inside the mix normalization; bit 4: MXFP4 experts.
 extern "C" int clef_configure(Model* m,uint32_t fast) noexcept{
     return protect([&]{
-        if(!m || !m->table.empty() || (fast&~15u))throw std::runtime_error("Invalid Clef-2 configuration");
+        if(!m || !m->table.empty() || (fast&~31u) || ((fast&16) && !(fast&1)))throw std::runtime_error("Invalid Clef-2 configuration");
         m->fast=fast;
         if(fast&1){
             CUDA_TRY(cudaMalloc(&m->error,sizeof(int)));
@@ -306,8 +306,9 @@ extern "C" int clef_bind(Model* m,const char* key,int64_t length,void* ptr,
             const int layer=std::stoi(name.substr(7));
             if(layer<0 || layer>=40)throw std::runtime_error("Invalid expert layer");
             auto& e=m->mx8[layer];
-            if(up)mx8_prepare(static_cast<const B*>(ptr),loc==2,1024,2048,true,e.up);
-            else mx8_prepare(static_cast<const B*>(ptr),loc==2,2048,512,false,e.down);
+            e.w4=m->fast&16;
+            if(up)mx8_prepare(static_cast<const B*>(ptr),loc==2,1024,2048,true,e.up,e.w4);
+            else mx8_prepare(static_cast<const B*>(ptr),loc==2,2048,512,false,e.down,e.w4);
             ptr=nullptr;
         }
         if(!m->table.emplace(name,Entry{ptr,loc==2,dtype,loc,count}).second)

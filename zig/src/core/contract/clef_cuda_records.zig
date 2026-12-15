@@ -56,10 +56,13 @@ const entries = [_]Entry{
     .{ .name = "mx8.quantize", .symbol = "_ZN4clef3mx88quantizeEPK13__nv_bfloat16PhS4_iibb", .threads = 256, .regs = 20 },
     .{ .name = "mx8.plan", .symbol = "_ZN4clef3mx84planILi256EEEvPKiPiP4int4S4_iS4_", .threads = 256, .regs = 34, .static = 3072 },
     .{ .name = "mx8.positions", .symbol = "_ZN4clef3mx89positionsEPKiS2_PiS3_S3_i", .threads = 256, .regs = 18 },
-    .{ .name = "mx8.gemm", .symbol = "_ZN4clef3mx84gemmILb0ELi256EEEvPKhS3_PKiNS0_6MatrixEPK4int4S5_iiPhSA_P13__nv_bfloat16", .threads = 256, .regs = 190 },
-    .{ .name = "mx8.gemm_gated", .symbol = "_ZN4clef3mx84gemmILb1ELi256EEEvPKhS3_PKiNS0_6MatrixEPK4int4S5_iiPhSA_P13__nv_bfloat16", .threads = 256, .regs = 190 },
+    .{ .name = "mx8.gemm", .symbol = "_ZN4clef3mx84gemmILb0ELi256ELb0EEEvPKhS3_PKiNS0_6MatrixEPK4int4S5_iiPhSA_P13__nv_bfloat16", .threads = 256, .regs = 190 },
+    .{ .name = "mx8.gemm_gated", .symbol = "_ZN4clef3mx84gemmILb1ELi256ELb0EEEvPKhS3_PKiNS0_6MatrixEPK4int4S5_iiPhSA_P13__nv_bfloat16", .threads = 256, .regs = 190 },
     .{ .name = "full_attn.flash", .symbol = "_ZN4clef9full_attn10flash_impl12flash_kernelILi8ELi32ELb0EEEvPK13__nv_bfloat16S5_S5_S5_PKhPS3_ii", .threads = 256, .regs = 253 },
     .{ .name = "delta.fused_chunks", .symbol = "_ZN4clef18fused_delta_detail6chunksILb0EEEvPK13__nv_bfloat16S4_S4_S4_S4_S4_S4_PS2_i", .threads = 256, .regs = 245 },
+    .{ .name = "mx8.quantize4", .symbol = "_ZN4clef3mx89quantize4EPK13__nv_bfloat16PhS4_iib", .threads = 256, .regs = 27 },
+    .{ .name = "mx8.gemm_w4", .symbol = "_ZN4clef3mx84gemmILb0ELi256ELb1EEEvPKhS3_PKiNS0_6MatrixEPK4int4S5_iiPhSA_P13__nv_bfloat16", .threads = 256, .regs = 192 },
+    .{ .name = "mx8.gemm_gated_w4", .symbol = "_ZN4clef3mx84gemmILb1ELi256ELb1EEEvPKhS3_PKiNS0_6MatrixEPK4int4S5_iiPhSA_P13__nv_bfloat16", .threads = 256, .regs = 192 },
 };
 
 /// Resolve contract probes against the same mangled CUDA symbols as the limits audit.
@@ -70,9 +73,10 @@ pub fn symbol(comptime name: []const u8) [:0]const u8 {
     };
 }
 
-/// Dynamic shared bytes the launcher raises the limit to: mx8::launch's Shape<256>::SMEM.
+/// Dynamic shared bytes the launcher raises the limit to: mx8::launch's Shape<256, W4>::SMEM.
 fn dynamic(name: []const u8) u32 {
-    return if (std.mem.startsWith(u8, name, "mx8.gemm")) 95232 else 0;
+    if (!std.mem.startsWith(u8, name, "mx8.gemm")) return 0;
+    return if (std.mem.endsWith(u8, name, "_w4")) 82944 else 95232;
 }
 
 /// __launch_bounds__ threads: mx8::gemm's Shape<256>::THREADS.

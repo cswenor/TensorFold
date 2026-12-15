@@ -1,5 +1,5 @@
 //! Clef-2's fast-tier routed expert products on SM121's block-scaled tensor cores: MXFP8 activations against MXFP8
-//! weight tiles, a device tile list of 256-row tiles, BF16 rows out or (gated) SwiGLU written as MXFP8.
+//! (or MXFP4) weight tiles, a device tile list of 256-row tiles, BF16 rows out or (gated) SwiGLU written as MXFP8.
 const std = @import("std");
 const cuda = @import("cuda");
 const gpu_check = @import("check.zig");
@@ -15,9 +15,11 @@ fn depth(s: c.Shape) usize {
     return s.k / 32 + 31;
 }
 
-/// Dynamic shared bytes of Shape<256>::SMEM: three stages of 256 A rows and 128 B rows (80 bytes a row), plus two
-/// slots of scale words.
-const smem: u32 = 3 * (256 + 128) * 80 + 2 * (256 + 128) * 4;
+/// Dynamic shared bytes of Shape<256, W4>::SMEM: three stages of 256 A rows and 128 B rows (80 bytes a row, 48 for
+/// MXFP4), plus two slots of scale words.
+fn smem(w4: bool) u32 {
+    return 3 * (256 * 80 + 128 * @as(u32, if (w4) 48 else 80)) + 2 * (256 + 128) * 4;
+}
 
 fn silu(x: f64) f64 {
     return x / (1 + @exp(-x));
@@ -26,7 +28,7 @@ fn silu(x: f64) f64 {
 const experts = [3]usize{ 3, 0, 9 };
 
 pub const Case = struct {
-    pub const Which = enum { gemm, gemm_gated };
+    pub const Which = enum { gemm, gemm_gated, gemm_w4, gemm_gated_w4 };
     rig: common.Rig,
     arena: std.heap.ArenaAllocator,
     which: Which,
@@ -55,7 +57,7 @@ pub const Case = struct {
             inline else => |op| contract.registry.clefSymbol("mx8." ++ @tagName(op)),
         };
         const f = try module.function(symbol);
-        try f.allowDynamicShared(smem);
+        try f.allowDynamicShared(smem(which == .gemm_w4 or which == .gemm_gated_w4));
         return .{ .rig = .{ .gpu = gpu, .s = s }, .arena = .init(gpu.gpa), .f = f, .which = which, .control = control };
     }
 
@@ -65,7 +67,11 @@ pub const Case = struct {
     }
 
     fn gated(self: *const Case) bool {
-        return self.which == .gemm_gated;
+        return self.which == .gemm_gated or self.which == .gemm_gated_w4;
+    }
+
+    fn w4(self: *const Case) bool {
+        return self.which == .gemm_w4 or self.which == .gemm_gated_w4;
     }
 
     fn spec(self: *const Case) c.Spec {
@@ -81,7 +87,7 @@ pub const Case = struct {
             // Gated: the SwiGLU's expf, add, divide and multiply.
             .ops = if (self.gated()) 8 else 0,
             .out = if (self.gated()) .f32 else .bf16,
-            // E4M3 and UE8M0 hold no infinity: gate 1 plants their NaN codes.
+            // E4M3 and UE8M0 hold no infinity: gate 1 plants their NaN codes (and MXFP4's, through its scales).
             .nan = .propagate,
             .tiles = .{ .{ .size = 256 }, .{}, .{} },
             .served = if (self.gated()) &.{ .{ .rows = 1, .n = 1024, .k = 2048 }, .{ .rows = 17, .n = 1024, .k = 2048 }, .{ .rows = 300, .n = 1024, .k = 2048 }, .{ .rows = 573, .n = 1024, .k = 2048 } } else &.{ .{ .rows = 1, .n = 2048, .k = 512 }, .{ .rows = 17, .n = 2048, .k = 512 }, .{ .rows = 300, .n = 2048, .k = 512 }, .{ .rows = 573, .n = 2048, .k = 512 } },
@@ -139,7 +145,7 @@ pub const Case = struct {
         const ascales = try a.alloc(u8, self.sources * kb);
         // Weights for every expert id up to the largest used, tile by tile.
         const count_e = 10;
-        const wbytes = n * k;
+        const wbytes = n * k / @as(usize, if (self.w4()) 2 else 1);
         const wcodes = try a.alloc(u8, count_e * wbytes);
         const wscales = try a.alloc(u8, count_e * n * kb);
         @memset(wcodes, 0);
@@ -148,13 +154,13 @@ pub const Case = struct {
         for (ascales) |*v| v.* = 120 + rng.uintLessThan(u8, 15);
         const codes = try a.alloc(u8, 3 * n * k);
         const scales = try a.alloc(u8, 3 * n * kb);
-        for (codes) |*v| v.* = finite(rng);
+        for (codes) |*v| v.* = if (self.w4()) rng.int(u4) else finite(rng);
         for (scales) |*v| v.* = 120 + rng.uintLessThan(u8, 15);
         if (fill == .stress) self.stress(acodes, ascales, codes, scales);
         if (fill == .nonfinite) {
             acodes[5] = 0x7f;
             ascales[(self.sources - 1) * kb + 1] = 0xff;
-            codes[3 * k + 7] = 0xff;
+            if (self.w4()) scales[5 * kb + 2] = 0xff else codes[3 * k + 7] = 0xff;
         }
         // Decoded operands for float64, and the weights in their tiles.
         self.a = try a.alloc(f64, self.sources * k);
@@ -167,9 +173,12 @@ pub const Case = struct {
                 const col = i % k;
                 const code = codes[slot * n * k + i];
                 const s = scales[slot * n * kb + i / 32];
-                v.* = mx.e4m3(code) * mx.ue8m0(s);
+                v.* = (if (self.w4()) mx.e2m1(code) else mx.e4m3(code)) * mx.ue8m0(s);
                 wscales[e * n * kb + mx.tileScale(row, col, k)] = s;
-                wcodes[e * wbytes + mx.tileValue(row, col, k)] = code;
+                if (self.w4()) {
+                    const at, const shift = mx.tileValue4(row, col, k);
+                    wcodes[e * wbytes + at] |= code << shift;
+                } else wcodes[e * wbytes + mx.tileValue(row, col, k)] = code;
             }
         }
         self.in = .{
@@ -198,7 +207,8 @@ pub const Case = struct {
         }
     }
 
-    /// Gate 4: integer products. A's values are 32 m (m 9 to 14) at scale 2^0, the weights 32 m' at one scale. K's second half repeats the first rotated by one input with the weights negated, so no
+    /// Gate 4: integer products. A's values are 32 m (m 9 to 14) at scale 2^0, the weights m' (E4M3 32 m', E2M1 2 to
+    /// 6) at one scale. K's second half repeats the first rotated by one input with the weights negated, so no
     /// order's roundings cancel in pairs, and A's copy of input 0 is 32 smaller: each sum is 32 times its row's first
     /// weight. Gate rows keep both halves positive instead: a large sum, so no accumulator's silu(gate) is near 0.
     /// The weights' scale puts each lane's partial past FP16's range.
@@ -207,7 +217,7 @@ pub const Case = struct {
         const half = k / 2;
         const log2k: u8 = @intCast(std.math.log2_int(usize, k));
         @memset(ascales, 127);
-        @memset(scales, 134 - log2k);
+        @memset(scales, if (self.w4()) 141 - log2k else 134 - log2k);
         for (acodes, 0..) |*v, i| {
             const col = if (i % k < half) i % k else (i % k - half + 1) % half;
             v.* = 0x78 + @as(u8, @intCast((i / k * 3 + col * 5) % 6 + 1));
@@ -216,9 +226,9 @@ pub const Case = struct {
         for (codes, 0..) |*v, i| {
             const col = if (i % k < half) i % k else (i % k - half + 1) % half;
             const m: u8 = @intCast((i / k * 7 + col * 3) % 4);
-            v.* = 0x78 + 2 * m;
+            v.* = if (self.w4()) 4 + m else 0x78 + 2 * m;
             const gate = self.gated() and i / k % self.n % 2 == 0;
-            if (i % k >= half and !gate) v.* |= 0x80;
+            if (i % k >= half and !gate) v.* |= if (self.w4()) 8 else 0x80;
         }
     }
 
@@ -235,7 +245,7 @@ pub const Case = struct {
         }
         // Two spare grid rows read the tile count and leave.
         const columns = self.n / 128 - @intFromBool(self.control);
-        try cuda.launch.launch(self.f, .{ .grid = .{ .x = @intCast(columns), .y = @intCast(self.tiles + 2) }, .block = .{ .x = 256 }, .shared = smem }, r.s, &args);
+        try cuda.launch.launch(self.f, .{ .grid = .{ .x = @intCast(columns), .y = @intCast(self.tiles + 2) }, .block = .{ .x = 256 }, .shared = smem(self.w4()) }, r.s, &args);
         try r.s.synchronize();
         if (self.gated()) {
             const a = r.gpu.gpa;

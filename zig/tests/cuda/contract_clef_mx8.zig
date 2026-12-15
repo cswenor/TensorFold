@@ -1,5 +1,5 @@
-//! Clef-2's fast-tier MX quantizers and routed-row placement on SM121: activations and weight tiles to MXFP8, the
-//! device tile plan and the atomic row positions.
+//! Clef-2's fast-tier MX quantizers and routed-row placement on SM121: activations and weight tiles to MXFP8
+//! (and MXFP4 weights), the device tile plan and the atomic row positions.
 const std = @import("std");
 const cuda = @import("cuda");
 const gpu_check = @import("check.zig");
@@ -18,6 +18,13 @@ pub fn e4m3(code: u8) f64 {
     return if (code & 0x80 != 0) -v else v;
 }
 
+/// E2M1 code to value: 0, 0.5, 1, 1.5, 2, 3, 4, 6 and their negatives.
+pub fn e2m1(code: u8) f64 {
+    const values = [8]f64{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
+    const v = values[code & 7];
+    return if (code & 8 != 0) -v else v;
+}
+
 /// A UE8M0 scale byte: 2^(b - 127), 0xff NaN.
 pub fn ue8m0(b: u8) f64 {
     return if (b == 0xff) std.math.nan(f64) else std.math.ldexp(@as(f64, 1), @as(i32, b) - 127);
@@ -31,6 +38,7 @@ fn table(comptime n: u8, comptime dec: fn (u8) f64) [n]f64 {
     return t;
 }
 const e4m3s = table(0x7f, e4m3);
+const e2m1s = table(8, e2m1);
 
 /// Round to nearest even onto `t`'s codes, saturating at the last.
 fn nearest(a: f64, t: []const f64) u8 {
@@ -53,6 +61,12 @@ pub fn toE4m3(v: f32) u8 {
     const sign: u8 = if (std.math.signbit(v)) 0x80 else 0;
     if (std.math.isNan(v)) return sign | 0x7f;
     return sign | nearest(@abs(@as(f64, v)), &e4m3s);
+}
+
+/// cvt.rn.satfinite to E2M1: a magnitude past 6 becomes 6, the sign is kept.
+pub fn toE2m1(v: f32) u8 {
+    const sign: u8 = if (std.math.signbit(v)) 8 else 0;
+    return sign | nearest(@abs(@as(f64, v)), &e2m1s);
 }
 
 /// The UE8M0 byte of the least power of two at or above amax / top (an FP32 quotient), between `least` and 254;
@@ -88,6 +102,13 @@ pub fn tileScale(row: usize, k: usize, kk: usize) usize {
     return ((row / 128 * (kk / 128) + k / 128) * 128 + row % 128) * 4 + k % 128 / 32;
 }
 
+/// MXFP4 tiles: [N/128][K/64][128][32] bytes, word t of a 32-input run holds inputs 4t..4t+3 and 16+4t..16+4t+3.
+pub fn tileValue4(row: usize, k: usize, kk: usize) struct { usize, u3 } {
+    const q = k % 32;
+    const nib = q % 4 + @as(usize, if (q >= 16) 4 else 0);
+    return .{ ((row / 128 * (kk / 64) + k / 64) * 128 + row % 128) * 32 + k % 64 / 32 * 16 + q % 16 / 4 * 4 + nib / 2, @intCast(4 * (nib % 2)) };
+}
+
 fn readInt(bytes: []const u8, i: usize) i32 {
     return std.mem.readInt(i32, bytes[4 * i ..][0..4], .little);
 }
@@ -99,11 +120,13 @@ fn label(comptime which: Case.Which) []const u8 {
         .quantize_down => "clef_cuda mx8.quantize down weights",
         .plan => "clef_cuda mx8.plan",
         .positions => "clef_cuda mx8.positions",
+        .quantize4_up => "clef_cuda mx8.quantize4 up weights",
+        .quantize4_down => "clef_cuda mx8.quantize4 down weights",
     };
 }
 
 pub const Case = struct {
-    pub const Which = enum { quantize, quantize_up, quantize_down, plan, positions };
+    pub const Which = enum { quantize, quantize_up, quantize_down, plan, positions, quantize4_up, quantize4_down };
     rig: common.Rig,
     arena: std.heap.ArenaAllocator,
     which: Which,
@@ -126,6 +149,7 @@ pub const Case = struct {
         const r = contract.registry;
         const symbol = switch (which) {
             .quantize, .quantize_up, .quantize_down => r.clefSymbol("mx8.quantize"),
+            .quantize4_up, .quantize4_down => r.clefSymbol("mx8.quantize4"),
             .plan => r.clefSymbol("mx8.plan"),
             .positions => r.clefSymbol("mx8.positions"),
         };
@@ -141,6 +165,10 @@ pub const Case = struct {
         return self.which != .plan and self.which != .positions;
     }
 
+    fn four(self: *const Case) bool {
+        return self.which == .quantize4_up or self.which == .quantize4_down;
+    }
+
     fn tiled(self: *const Case) bool {
         return self.quantizes() and self.which != .quantize;
     }
@@ -150,7 +178,7 @@ pub const Case = struct {
     }
 
     fn interleave(self: *const Case) bool {
-        return self.which == .quantize_up;
+        return self.which == .quantize_up or self.which == .quantize4_up;
     }
 
     fn spec(self: *const Case) c.Spec {
@@ -163,6 +191,10 @@ pub const Case = struct {
         const quantize = "per 32-input block, the least power of two at or above amax / 448 (UE8M0 1 to 254, amax by fmaxf, so " ++
             "a NaN is left out), values rounded to nearest even E4M3 and saturated to 448; a NaN stays E4M3 NaN, an infinity " ++
             "becomes +-448, and frexpf(inf) gives its block the scale 2^0";
+        const quantize4 = "per 32-input block, of the powers of two at or above amax / 6 (UE8M0 2 to 254) and the one below, " ++
+            "the one whose E2M1 values (round to nearest even, saturated to 6) leave the smaller squared error (ties to the " ++
+            "larger); a block holding a NaN or an infinity has no squared error below infinity, so it stores zero codes under " ++
+            "the scale of its finite amax (2^0 when the amax is infinite)";
         return .{
             .name = name,
             .accum = .none,
@@ -170,6 +202,7 @@ pub const Case = struct {
             .out = .raw,
             .nan = .{ .stated = switch (self.which) {
                 .quantize, .quantize_up, .quantize_down => quantize,
+                .quantize4_up, .quantize4_down => quantize4,
                 .plan => "integer plan only; a count total that differs from the pair count raises the error flag",
                 .positions => "integer placement only; rejected pairs (ID -1) take no row, and the order of rows within an " ++
                     "expert varies run to run, so each run is compared as each pair's token through its row and each " ++
@@ -182,8 +215,8 @@ pub const Case = struct {
             },
             .served = switch (self.which) {
                 .quantize => &.{ .{ .rows = 5, .n = 2048, .k = 1 }, .{ .rows = 33, .n = 2048, .k = 1 }, .{ .rows = 8192, .n = 2048, .k = 1 } },
-                .quantize_up => &.{.{ .rows = 1024, .n = 2048, .k = 1 }},
-                .quantize_down => &.{.{ .rows = 2048, .n = 512, .k = 1 }},
+                .quantize_up, .quantize4_up => &.{.{ .rows = 1024, .n = 2048, .k = 1 }},
+                .quantize_down, .quantize4_down => &.{.{ .rows = 2048, .n = 512, .k = 1 }},
                 // n = 2 sends every pair to one expert.
                 .plan, .positions => &.{ .{ .rows = 5, .n = 1, .k = 1 }, .{ .rows = 33, .n = 1, .k = 1 }, .{ .rows = 8192, .n = 1, .k = 1 }, .{ .rows = 8192, .n = 2, .k = 1 } },
             },
@@ -245,7 +278,7 @@ pub const Case = struct {
         self.in[0] = try self.rig.input(std.mem.sliceAsBytes(bits));
         // Weight tiles hold 128 rows: a part tile keeps the rest of its bytes unwritten.
         const whole = self.padded() * self.width;
-        self.out[0] = try self.rig.output(whole);
+        self.out[0] = try self.rig.output(if (self.four()) whole / 2 else whole);
         self.out[1] = try self.rig.output(whole / 32);
     }
 
@@ -321,7 +354,7 @@ pub const Case = struct {
                 const k: i32 = @intCast(self.width);
                 const rows: i32 = @intCast(self.rows);
                 const inter: u8 = @intFromBool(self.interleave());
-                try common.launch(r, self.f, blocks, 1, 256, .{ self.in[0], self.out[0], self.out[1], rows, k, inter, @as(u8, @intFromBool(self.tiled())) });
+                if (self.four()) try common.launch(r, self.f, blocks, 1, 256, .{ self.in[0], self.out[0], self.out[1], rows, k, inter }) else try common.launch(r, self.f, blocks, 1, 256, .{ self.in[0], self.out[0], self.out[1], rows, k, inter, @as(u8, @intFromBool(self.tiled())) });
             },
         }
     }
@@ -412,7 +445,7 @@ pub const Case = struct {
         const kk = self.width;
         const blocks = kk / 32;
         const whole = self.padded() * kk;
-        const values = out[0..whole];
+        const values = out[0..if (self.four()) whole / 2 else whole];
         const scales = out[values.len..];
         for (0..self.rows) |row| for (0..blocks) |blk| {
             const from = if (!self.interleave()) row else if (row % 2 == 1) self.rows / 2 + row / 2 else row / 2;
@@ -421,9 +454,12 @@ pub const Case = struct {
             var codes: [32]u8 = undefined;
             for (&codes, 0..) |*code, t| {
                 const col = blk * 32 + t;
-                code.* = values[if (self.tiled()) tileValue(row, col, kk) else row * kk + col];
+                if (self.four()) {
+                    const at, const shift = tileValue4(row, col, kk);
+                    code.* = values[at] >> shift & 15;
+                } else code.* = values[if (self.tiled()) tileValue(row, col, kk) else row * kk + col];
             }
-            if (eight(xs, s, &codes)) |why| return why;
+            if (if (self.four()) fourBit(xs, s, &codes) else eight(xs, s, &codes)) |why| return why;
         };
         return null;
     }
@@ -434,6 +470,35 @@ pub const Case = struct {
             const want = toE4m3(scaled(x, s));
             if (code != want and !(std.math.isNan(e4m3(code)) and std.math.isNan(e4m3(want)))) return "wrong E4M3 value";
         }
+        return null;
+    }
+
+    /// Both candidate scales' squared errors in float64; within 2^-16 of each other either may win, since the
+    /// kernel compares FP32 sums.
+    fn fourBit(xs: []const f32, s: u8, codes: []const u8) ?[]const u8 {
+        const top: i32 = scaleByte(amaxOf(xs), 6, 2);
+        var err = [2]f64{ std.math.inf(f64), std.math.inf(f64) };
+        for (&err, 0..) |*e, j| {
+            const cand = top - @as(i32, @intCast(j));
+            if (top == 0 or cand < 1) continue;
+            var total: f64 = 0;
+            for (xs) |x| {
+                const d = x - e2m1(toE2m1(scaled(x, @intCast(cand)))) * ue8m0(@intCast(cand));
+                total += d * d;
+            }
+            // Past FP32's largest value the kernel's sum is infinite too.
+            if (!std.math.isNan(total) and total < 0x1p128) e.* = total;
+        }
+        if (std.math.isInf(err[0]) and std.math.isInf(err[1])) {
+            if (s != top) return "wrong E2M1 block scale for a block with no finite error";
+            for (codes) |code| if (code != 0) return "a block with no finite error stored a nonzero code";
+            return null;
+        }
+        // FP32 squares underflow below 2^-149: errors that small are not told apart.
+        const close = @abs(err[0] - err[1]) <= 0x1p-16 * @max(err[0], err[1]) + 0x1p-140;
+        const best = top - @intFromBool(err[1] < err[0]);
+        if (s != best and !(close and (s == top or s == top - 1))) return "wrong E2M1 block scale";
+        for (xs, codes) |x, code| if (e2m1(code) != e2m1(toE2m1(scaled(x, s)))) return "wrong E2M1 value";
         return null;
     }
 };
