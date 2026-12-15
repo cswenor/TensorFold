@@ -233,3 +233,92 @@ zig-out/bin/tf-cuda-test kernel-contract clef_cuda --jobs 6
 ```
 
 With the baseline's `attention.cuh` in the same runner, the updated cases failed as expected. Softmax, combine and both `tile_mma` cases failed the shapes gate at 129 positions with the chunk at 128. Softmax and combine also failed the sums gate, and their register records showed the baseline's 29 and 23. Only SM121 ran on hardware.
+
+## Two ranks: one record split across two DGX Sparks
+
+`serve --tp 2` runs one decision record on two GB10s, one process each, over the fabric's tensor-parallel session.
+Both ranks load the whole checkpoint. For every record, rank 0 sends the ids over the plan link, and both ranks run
+the forward. Each rank runs half of the record's work in three places and trades the result rows with the other rank:
+
+- **Routed experts:** each MoE layer deals its experts out by load, from routing counts both ranks already hold.
+  The trade goes in four pieces, each as soon as its experts finish, while the shared expert runs.
+- **Indexed attention:** one KV group (eight query heads) per rank.
+- **Gated delta layers:** 16 of the 32 value heads (and their eight key heads) per rank.
+
+The rest (projections, hyper-connection mixers, PLE, routing, the shared expert, residuals) runs on both ranks.
+Every expert GEMM, attention head and recurrence sees the same inputs as on one rank, so the result rows are bit for
+bit the single-rank rows. No kernel changed. The attention kernels run on one KV group's views of their group-major
+buffers, softmax at 128 threads a block. The gated-delta kernels run on 16 heads' buffers through offsets, after rank 1
+copies its heads' convolution columns into head 0's place.
+
+### Setup
+
+Two DGX Sparks, `skiron` (rank 0) and `kaikias` (rank 1), both with the same OS, driver, CUDA and build as above.
+One 200G QSFP cable joins ConnectX-7 port 0 on each box, and both PCI functions of the port are on their own /24. NCCL
+2.30.7 (the `nvidia-nccl` wheel) ran over RoCE v2 on both functions (`NET/IB/0` and `NET/IB/1`, no socket
+transport).
+
+```sh
+# both hosts: the same build, checkpoint path and owner-only key file; rank 1 first
+export TF_RANK_SECRET_FILE=$PWD/rank.key TF_NCCL_LIB=/path/to/libnccl.so.2
+export NCCL_SOCKET_IFNAME=enp1s0f0np0 NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_IB_GID_INDEX=3 NCCL_MAX_NCHANNELS=4
+TF_QWEN4_FAST_PROJ=1 zig-out/native/bin/tensorfold-native serve ~/clef2-bf16/clef-2 --name Cloudflare/clef-2 \
+  --backend cuda --host 127.0.0.1 --port 8888 --no-drafts --parallel 1 --no-update-check \
+  --tp 2 --rank 1 --master RANK0_ADDR         # rank 0: the same with --rank 0; it serves HTTP
+```
+
+Both ranks are ready in about 92 s, against 78 s for one rank. Before the first record the ranks check that their
+`config.json`, shard index, `joint_head_config.json`, server and library hashes agree. Each rank holds the whole
+checkpoint, as one rank does. `NCCL_MAX_NCHANNELS` at 4, 8 or 16 gave the same times within noise.
+
+### Checks
+
+`clef_replay.py` against rank 0 matched all three ordered reply hashes (`db8e63a8…`, `a48f1846…`, `73ddc024…`),
+with no top changes, crossings or unstable repeats. `clef2_smoke.py --check-reference --prefill` gave the boundary
+digest `1a4ae00e…` on both setups. We also ran a further 206 requests (246 choice questions) of our own: two ranks
+returned the same probabilities as one rank for all of them.
+
+### Matched runs
+
+Both columns used the same server and library on the same two boxes, one after the other. One rank ran on `skiron`
+alone. Medians are of three passes after a warm-up, from `clef_time.py --reps 3`.
+
+| Input tokens | One rank | Two ranks | Speedup |
+|---:|---:|---:|---:|
+| 258 | 0.3617 | 0.2349 | 1.54× |
+| 1690 | 0.8202 | 0.6486 | 1.26× |
+| 2048 | 0.9295 | 0.7360 | 1.26× |
+| 2049 | 0.9403 | 0.7444 | 1.26× |
+| 2050 | 0.9384 | 0.7431 | 1.26× |
+| 2051 | 0.9344 | 0.7514 | 1.24× |
+| 8192 | 3.8144 | 3.0072 | 1.27× |
+
+`clef_time.py --sweep` (the 96 records back to back, 46,687 input tokens) took 43.363 s on one rank (2.214
+decisions/s) and 29.406 s on two (3.265 decisions/s). Two separate single-rank servers would serve about 4.4/s, so the
+split is for latency, not throughput.
+
+### Where the time goes
+
+Nsys on rank 0, one warm record each:
+
+| ms | 3,363 tokens, one rank | two ranks | 7,927 tokens, one rank | two ranks |
+|---|---:|---:|---:|---:|
+| request span | 1,480 | 1,177 | 3,698 | 2,845 |
+| compute kernels busy | 1,380 | 1,000 | 3,523 | 2,486 |
+| NCCL kernels with no compute running | – | 89 | – | 185 |
+| NCCL kernels under compute | – | 151 | – | 289 |
+| idle | 100 | 88 | 175 | 174 |
+
+Attention, the gated-delta kernels and TRSM, and the routed-expert GEMMs halve. The parts both ranks still run take
+about 0.6 s at 3.4K tokens and 1.4 s at 7.9K. These are the dense projections, the hyper-connection mixers, the
+residual updates and routing.
+
+Splitting those by rows would also need row-invariant GEMMs. Run on half the rows, cuBLAS (13.0, same call as
+`Ctx::linear`) returns different bits for the mixer's 8192-to-4 projection at all 14 row counts we tested (160 to
+8,192), and for the 8192-to-256 projection at 7 of them. Without row-invariant GEMMs, every gain past these numbers
+would cost the bit-for-bit match.
+
+| SHA-256 | Two ranks and one rank |
+|---|---|
+| Serving executable | `f1675a7b2ad6e17814d94e9fe95e5a8659cac534976820e8c8357219aa4b9878` |
+| Mapped library | `ce75c9bf14f7a15cb9a32d0e26d1c0ac7f987036ea3f9b567768b0a6a30db531` |

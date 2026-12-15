@@ -25,6 +25,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 - Clef-2 CUDA decisions run attention chunks over the positions with keys left, reduce the mixer RMS a warp per item and prefault the host tables after binding, with bit-identical replies (#8149).
 
+- Qwen4 CUDA splits each Clef-2 decision across two GPUs with `--tp 2` (one process each, over NCCL): routed experts, attention KV groups and gated-delta heads, with bit-identical replies; 1.24–1.54× faster on two DGX Sparks.
+
 - Add opt-in CUDA device-resident token feedback and 2-slot decode input ring scaffolding (`TF_X_DECODE_FEEDBACK`, default off, strict refusal while unwired).
 
 
