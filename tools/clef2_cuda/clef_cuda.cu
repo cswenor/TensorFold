@@ -4,6 +4,7 @@
 #include "experts.cuh"
 #include "moe_mx8.cuh"
 #include "delta.cuh"
+#include "delta_fused.cuh"
 #include "attention.cuh"
 #include <cstdio>
 #include <sys/mman.h>
@@ -48,7 +49,7 @@ struct Model {
     size_t bound_bytes=0;
     bool busy=false;
     // Opt-in fast tier (clef_configure): bit 0 runs the routed experts in MXFP8 from the library's own copies,
-    // bit 1 the fused flash attention.
+    // bit 1 the fused flash attention, bit 2 the one-launch gated delta-net recurrence.
     uint32_t fast=0;
     std::vector<mx8::Experts> mx8=std::vector<mx8::Experts>(40);
     int* error=nullptr;
@@ -135,6 +136,7 @@ struct Model {
             };
             project("attn_hyper_connection.","a");
             if(layer%4==3)attention(c,w,x,b,n,fast&2);
+            else if(fast&4)delta_fused(c,w,x,b,n);
             else delta(c,w,x,b,n);
             c.rewind(start);
             show(layer,"b",b,2048,false);
@@ -209,10 +211,11 @@ extern "C" int clef_finish_bind(Model* m) noexcept{
     });
 }
 extern "C" void clef_clear(Model* m) noexcept{if(m)m->clear();}
-// Choose the opt-in fast tier before binding; 0 keeps the exact path. Bit 0: MXFP8 routed experts; bit 1: flash attention.
+// Choose the opt-in fast tier before binding; 0 keeps the exact path. Bit 0: MXFP8 routed experts; bit 1: flash attention;
+// bit 2: fused gated delta-net.
 extern "C" int clef_configure(Model* m,uint32_t fast) noexcept{
     return protect([&]{
-        if(!m || !m->table.empty() || (fast&~3u))throw std::runtime_error("Invalid Clef-2 configuration");
+        if(!m || !m->table.empty() || (fast&~7u))throw std::runtime_error("Invalid Clef-2 configuration");
         m->fast=fast;
         if(fast&1){
             CUDA_TRY(cudaMalloc(&m->error,sizeof(int)));

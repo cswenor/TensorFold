@@ -4,6 +4,7 @@ const Rule = @import("environment.zig").Rule;
 pub const rules = [_]Rule{
     .{ .name = "TF_CLEF_FAST_EXPERTS", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 runs Clef-2's routed experts in MXFP8 on Spark: faster, approximate, outside the exact receipts)" },
     .{ .name = "TF_CLEF_FAST_ATTENTION", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 runs Clef-2's full-attention layers as one fused flash kernel on Spark: faster, rounds differently from the exact receipts)" },
+    .{ .name = "TF_CLEF_FAST_DELTA", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 runs Clef-2's gated delta-net recurrence as one kernel a layer on Spark: faster, rounds differently from the exact receipts)" },
 };
 
 pub fn cases(comptime Case: type) []const Case {
@@ -12,5 +13,7 @@ pub fn cases(comptime Case: type) []const Case {
         .{ .name = "TF_CLEF_FAST_EXPERTS", .raw = "1", .n = 1 },
         .{ .name = "TF_CLEF_FAST_ATTENTION", .raw = "0", .n = 0 },
         .{ .name = "TF_CLEF_FAST_ATTENTION", .raw = "1", .n = 1 },
+        .{ .name = "TF_CLEF_FAST_DELTA", .raw = "0", .n = 0 },
+        .{ .name = "TF_CLEF_FAST_DELTA", .raw = "1", .n = 1 },
     };
 }

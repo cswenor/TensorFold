@@ -17,6 +17,7 @@ pub fn fastBits() !u32 {
     var bits: u32 = 0;
     if (try env.read(bool, "TF_CLEF_FAST_EXPERTS", false)) bits |= 1;
     if (try env.read(bool, "TF_CLEF_FAST_ATTENTION", false)) bits |= 2;
+    if (try env.read(bool, "TF_CLEF_FAST_DELTA", false)) bits |= 4;
     return bits;
 }
 
