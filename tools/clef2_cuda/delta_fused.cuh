@@ -491,7 +491,8 @@ static inline void fused_delta(Ctx& c, const Weights& w, const B* packed, B* z, 
     CUDA_TRY(cudaGetLastError());
 }
 
-// Drop-in for delta(): same projections and out_proj, fused chunk recurrence.
+// Drop-in for delta(): same projections and out_proj, fused chunk recurrence. A rank split runs it whole on every
+// rank: one block walks each head's chunks in turn, so fewer heads a rank would not finish sooner.
 static inline void delta_fused(Ctx& c, const Weights& w, const B* x, B* out, int n) {
     B *packed = c.alloc<B>(size_t(n) * 8192), *z = c.alloc<B>(size_t(n) * 4096);
     B *b = c.alloc<B>(size_t(n) * 32), *a = c.alloc<B>(size_t(n) * 32);

@@ -241,7 +241,7 @@ extern "C" uint32_t clef_copies_experts(Model* m) noexcept{return m && (m->fast&
 // Two or four ranks split every record from here on: all bind the whole checkpoint and run each forward on the same
 // ids, in the same order; `gather` makes every rank's rows whole on every rank, on the library's stream. Of the fast
 // tier, only the switches whose kernels know their rank's share may be on.
-constexpr uint32_t split_fast=1|2|8|16;
+constexpr uint32_t split_fast=1|2|4|8|16;
 extern "C" int clef_split(Model* m,int rank,int world,Gather gather,void* ctx) noexcept{
     return protect([&]{
         if(!m||m->busy||(world!=2&&world!=4)||rank<0||rank>=world||!gather)throw std::runtime_error("Invalid Clef-2 rank split");
