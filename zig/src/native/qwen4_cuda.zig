@@ -18,6 +18,7 @@ const P = struct {
     driver: C.Driver,
     context: C.Context,
     storage: B,
+    device: u32 = 0,
     pub fn open(a: std.mem.Allocator, _: std.Io, o: Api.Open) !*Self {
         const p = try a.create(Self);
         errdefer a.destroy(p);
@@ -26,6 +27,7 @@ const P = struct {
         p.driver = try C.Driver.open();
         errdefer p.driver.close();
         const ordinal = std.math.cast(c_int, device) orelse return error.Qwen4Device;
+        p.device = std.math.cast(u32, device) orelse return error.Qwen4Device;
         try @import("cuda_schedule.zig").apply(&p.driver, ordinal); // TF_CUDA_SCHED, before the context starts
         p.context = try C.Context.init(&p.driver, ordinal);
         errdefer p.context.deinit();
@@ -55,8 +57,11 @@ const P = struct {
     }
 
     const Precision = @import("clef_precision.zig").Precision;
+    const Ranks = @import("clef_ranks.zig").Ranks;
     const Joint = struct {
         precision: ?Precision = null,
+        /// `--tp 2`: rank 0 sends each record's ids before its forward; rank 1 only replays them (followDecisions).
+        ranks: ?*Ranks = null,
         record: Engine.Tensor = undefined,
         head: *JS.Head,
         stream: C.Stream,
@@ -65,7 +70,14 @@ const P = struct {
         }
         fn begin(ctx: *anyopaque, spec: *const L.readout.Spec, ids: []const u32, rows_out: *?*const Engine.Tensor) anyerror!*anyopaque {
             const j = from(ctx);
-            if (j.precision) |*v| try v.run(ids);
+            if (j.precision) |*v| {
+                if (j.ranks) |r| {
+                    if (r.rank != 0) return error.Clef2FollowerServesNoRecords;
+                    if (v.rows != 0) return error.BusyClefPrecision;
+                    try r.send(ids);
+                }
+                try v.run(ids);
+            }
             errdefer if (j.precision) |*v| v.release();
             const state = try JS.state.open(j.head, .{ .question_spans = spec.question_spans, .question_types = spec.question_types, .option_spans = spec.option_spans, .option_question = spec.option_question, .prompt = ids }, j.stream);
             if (j.precision) |*v| {
@@ -100,27 +112,38 @@ const P = struct {
         }
         fn deinit(ctx: *anyopaque) void {
             const j = from(ctx);
+            if (j.ranks) |r| r.close();
             if (j.precision) |*v| v.deinit();
             const a = j.head.gpa;
             j.head.deinit();
             a.destroy(j);
         }
     };
-    pub fn attachDecision(p: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, e: *Engine, adapter: anytype, uses_tfp6: bool) !void {
+    pub fn attachDecision(p: *Self, a: std.mem.Allocator, io: std.Io, o: Api.Open, e: *Engine, adapter: anytype, uses_tfp6: bool) !void {
+        const dir = o.dir;
         var why: schema.Problem = .{};
         var hd = try schema.load.open(a, io, dir, &why);
         defer hd.close(io);
         if (e.model.head.params.format != .bf16 or e.c.hidden != hd.weights.cfg.hidden_size or e.c.vocab != 248320) return error.Clef2IncompatibleBackbone;
         var precision: ?Precision = null;
+        var ranks: ?*Ranks = null;
         try Precision.validateRoute(uses_tfp6, e.gpu.tfp6 != null, e.reader.stats.routed.isBf16());
+        if (o.tp == 2 and uses_tfp6) return error.Clef2RanksNeedBf16Experts;
+        errdefer if (ranks) |r| r.close();
+        errdefer if (precision) |*v| v.deinit();
         if (!uses_tfp6) {
             const bin = try std.process.executableDirPathAlloc(io, a);
             defer a.free(bin);
             const path = try std.fs.path.join(a, &.{ bin, "libclef_cuda.so" });
             defer a.free(path);
             precision = try Precision.init(path, e);
+            // each rank has bound its whole checkpoint before the two meet
+            if (o.tp == 2) {
+                const mine = try @import("clef_ranks.zig").identity(a, io, dir, path);
+                ranks = try Ranks.open(a, &p.driver, .{ .rank = o.rank, .master = o.master, .master_port = o.master_port, .device = p.device }, mine);
+            }
         }
-        errdefer if (precision) |*v| v.deinit();
+        if (ranks) |r| try precision.?.split(r.rank, &Ranks.swap, r);
         const j = try a.create(Joint);
         errdefer a.destroy(j);
         var w = try JS.weights.Weights.upload(a, &p.driver, &hd.file, &hd.weights);
@@ -129,10 +152,25 @@ const P = struct {
         j.* = .{ .stream = p.storage.stream, .head = try JS.Head.init(a, &p.driver, w, b, e.model.head.weight.ptr, e.c.vocab) };
         j.head.row_major = true;
         j.precision = precision;
+        j.ranks = ranks;
         if (j.precision != null) {
-            std.log.info("Clef-2 BF16 full-record CUDA", .{});
+            std.log.info("Clef-2 BF16 full-record CUDA{s}", .{if (ranks) |r| if (r.rank == 0) ", split with rank 1" else ", rank 1 replaying rank 0's records" else ""});
         }
         adapter.joint = .{ .ptr = j, .info = .{ .max_rows = @intCast(b.rows), .max_questions = @intCast(b.questions), .max_options = @intCast(b.options) }, .open = Joint.begin, .consume = Joint.consume, .finish = Joint.finish, .close = Joint.release, .deinit = Joint.deinit };
+    }
+    /// Rank 1 of `--tp 2`: each record rank 0 sends runs through this rank's share until rank 0 stops.
+    pub fn followDecisions(joint: *anyopaque) !void {
+        const j = Joint.from(joint);
+        const r = j.ranks orelse return error.Clef2NotSplit;
+        const v = if (j.precision) |*x| x else return error.Clef2NotSplit;
+        while (try r.next()) |ids| {
+            // rank 0 refuses the same record the same way, before either rank's first trade
+            v.run(ids) catch |err| {
+                std.log.warn("Clef-2 rank 1: a record of {d} tokens failed: {t}", .{ ids.len, err });
+                continue;
+            };
+            v.release();
+        }
     }
     pub fn defaultContext(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const F.Config) usize {
         if (c.experts > 0) {

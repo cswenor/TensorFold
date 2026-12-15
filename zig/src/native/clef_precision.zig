@@ -8,6 +8,7 @@ const Bind = *const fn (Handle, [*]const u8, i64, u64, [*]const usize, c_int, c_
 const Forward = *const fn (Handle, [*]const u32, i64, *u64, ?*anyopaque) callconv(.c) c_int;
 const Abi = *const fn () callconv(.c) u32;
 const Finish = *const fn (Handle) callconv(.c) c_int;
+const Split = *const fn (Handle, c_int, c_int, *const anyopaque, ?*anyopaque) callconv(.c) c_int;
 
 pub const Precision = struct {
     lib: std.DynLib,
@@ -127,6 +128,11 @@ pub const Precision = struct {
         self.drop(self.ctx);
         if (linux) self.lib.close();
         self.* = undefined;
+    }
+    /// Two ranks (`clef_ranks.zig`): from here on each forward runs this rank's share and trades rows through `swap`.
+    pub fn split(self: *Precision, rank: u32, swap: *const anyopaque, ctx: *anyopaque) !void {
+        const f = self.lib.lookup(Split, "clef_split") orelse return error.IncompatibleClefPrecision;
+        if (f(self.ctx, @intCast(rank), 2, swap, ctx) != 0) return error.PrecisionSplitFailed;
     }
     pub fn release(self: *Precision) void {
         self.clear(self.ctx);
