@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- Qwen4 CUDA splits each Clef-2 decision across two GPUs with `--tp 2` (one process each, over NCCL): routed experts, attention KV groups and gated-delta heads, with bit-identical replies; 1.24–1.54× faster on two DGX Sparks.
+
 - **mlx_tf TFQ loader hardening:** Guard fusion arithmetic overflows, table bounds/alignment, shard spans, and OOM mmap cleanup.
 
 - **vulkan_tf server slots hardening:** Guard `SlotTable` OOM bind, LRU eviction, prefix rollback, and invalid slot bounds.
