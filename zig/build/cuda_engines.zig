@@ -117,6 +117,7 @@ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
             .{ .name = "ricursive_cuda", .module = @import("ricursive_cuda.zig").module(b, target, optimize, cuda, core, lanes) },
             .{ .name = "ernie5_5_cuda", .module = @import("ernie5_5_cuda.zig").served(b, target, optimize, cuda, core, lanes, api, @import("tp.zig").moduleWith(b, target, optimize, cuda, verbs)) },
             .{ .name = "uocr_cuda", .module = uocrCuda(b, target, optimize, cuda, core, lanes) },
+            .{ .name = "tp", .module = @import("tp.zig").moduleWith(b, target, optimize, cuda, verbs) }, // Clef-2 at --tp 2
         },
     });
     mod.addImport("qwen4", @import("qwen4.zig").module(b, target, optimize, core));
