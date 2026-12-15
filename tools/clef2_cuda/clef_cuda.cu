@@ -5,6 +5,10 @@
 #include "delta.cuh"
 #include "attention.cuh"
 #include <cstdio>
+#include <sys/mman.h>
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
 #include <cstdlib>
 #include <type_traits>
 #include <initializer_list>
@@ -39,6 +43,7 @@ struct Model {
     Table table;
     Ctx c;
     std::vector<void*> owned;
+    std::vector<std::pair<uintptr_t,uintptr_t>> host;
     size_t bound_bytes=0;
     bool busy=false;
     ~Model(){for(auto p:owned)cudaFree(p);}
@@ -140,6 +145,17 @@ extern "C" Model* clef_create() noexcept{
     return p;
 }
 extern "C" void clef_drop(Model* m) noexcept{delete m;}
+// After binding, fault the host tables (embedding, PLE n-grams) in so that no request reads them from disk.
+extern "C" int clef_finish_bind(Model* m) noexcept{
+    return protect([&]{
+        if(!m)throw std::runtime_error("Invalid model");
+        for(const auto& [lo,hi]:m->host){
+            void* p=reinterpret_cast<void*>(lo);
+            if(madvise(p,hi-lo,MADV_WILLNEED)!=0 || madvise(p,hi-lo,MADV_POPULATE_READ)!=0)
+                std::fprintf(stderr,"Clef-2: could not prefault a host table\n");
+        }
+    });
+}
 extern "C" void clef_clear(Model* m) noexcept{if(m)m->clear();}
 // Reject mismatched shapes before launching any fixed-width kernels.
 static void check_shape(const std::string& name,const int64_t* shape,int rank,int dtype,int loc){
@@ -205,6 +221,12 @@ extern "C" int clef_bind(Model* m,const char* key,int64_t length,void* ptr,
             CUDA_TRY(cudaMemcpy(m->owned.back(),ptr,bytes,cudaMemcpyHostToDevice));
             ptr=m->owned.back();
             m->bound_bytes+=bytes;
+        }
+        if(loc==0){
+            // Host tables are read row by row at random; clef_finish_bind faults them in.
+            const uintptr_t page=4096, lo=reinterpret_cast<uintptr_t>(ptr)&~(page-1);
+            const size_t bytes=count*(dtype==0?2:dtype==2?8:4);
+            m->host.push_back({lo,(reinterpret_cast<uintptr_t>(ptr)+bytes+page-1)&~(page-1)});
         }
         if(!m->table.emplace(std::string(key,length),Entry{ptr,loc==2,dtype,loc,count}).second)
             throw std::runtime_error("Duplicate parameter");

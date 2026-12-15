@@ -7,6 +7,7 @@ const Drop = *const fn (Handle) callconv(.c) void;
 const Bind = *const fn (Handle, [*]const u8, i64, u64, [*]const usize, c_int, c_int, c_int) callconv(.c) c_int;
 const Forward = *const fn (Handle, [*]const u32, i64, *u64, ?*anyopaque) callconv(.c) c_int;
 const Abi = *const fn () callconv(.c) u32;
+const Finish = *const fn (Handle) callconv(.c) c_int;
 
 pub const Precision = struct {
     lib: std.DynLib,
@@ -74,6 +75,7 @@ pub const Precision = struct {
         const forward = lib.lookup(Forward, "clef_forward") orelse return error.IncompatibleClefPrecision;
         const drop = lib.lookup(Drop, "clef_drop") orelse return error.IncompatibleClefPrecision;
         const clear = lib.lookup(Drop, "clef_clear") orelse return error.IncompatibleClefPrecision;
+        const finish = lib.lookup(Finish, "clef_finish_bind") orelse return error.IncompatibleClefPrecision;
         const ctx = create() orelse return error.OutOfMemory;
         errdefer drop(ctx);
 
@@ -117,6 +119,7 @@ pub const Precision = struct {
             if (bind(ctx, key.ptr, @intCast(key.len), ptr, &t.shape, t.rank, dtype, location) != 0) return error.PrecisionBindFailed;
         }
 
+        if (finish(ctx) != 0) return error.PrecisionBindFailed;
         return .{ .ctx = ctx, .lib = lib, .forward = forward, .drop = drop, .clear = clear };
     }
 
