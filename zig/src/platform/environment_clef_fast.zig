@@ -1,0 +1,13 @@
+//! Clef-2's opt-in fast tier on Spark: approximate arithmetic outside the exact receipts, every switch off by default.
+const Rule = @import("environment.zig").Rule;
+
+pub const rules = [_]Rule{
+    .{ .name = "TF_CLEF_FAST_EXPERTS", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 runs Clef-2's routed experts in MXFP8 on Spark: faster, approximate, outside the exact receipts)" },
+};
+
+pub fn cases(comptime Case: type) []const Case {
+    return &.{
+        .{ .name = "TF_CLEF_FAST_EXPERTS", .raw = "0", .n = 0 },
+        .{ .name = "TF_CLEF_FAST_EXPERTS", .raw = "1", .n = 1 },
+    };
+}
