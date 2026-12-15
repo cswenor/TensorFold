@@ -157,6 +157,14 @@ extern "C" int clef_finish_bind(Model* m) noexcept{
     });
 }
 extern "C" void clef_clear(Model* m) noexcept{if(m)m->clear();}
+// Two ranks split every record from here on: both bind the whole checkpoint and run each forward on the same ids,
+// in the same order; `swap` trades rows with the other rank on the library's stream.
+extern "C" int clef_split(Model* m,int rank,int world,Swap swap,void* ctx) noexcept{
+    return protect([&]{
+        if(!m||m->busy||world!=2||rank<0||rank>=world||!swap)throw std::runtime_error("Invalid Clef-2 rank split");
+        m->c.split.open(rank,swap,ctx);
+    });
+}
 // Reject mismatched shapes before launching any fixed-width kernels.
 static void check_shape(const std::string& name,const int64_t* shape,int rank,int dtype,int loc){
     const auto dot=name.find('.',7);
