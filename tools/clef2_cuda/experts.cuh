@@ -280,6 +280,23 @@ __global__ void unpack(const B* src, B* dst, int k) {
     *reinterpret_cast<uint2*>(dst+r*k+c) = *reinterpret_cast<const uint2*>(src+idx);
 }
 
+// Two ranks hold every expert, so each layer deals its routed experts out by load: largest count first, to the
+// lighter rank (rank 0 on ties), each expert costing its rows plus a fixed launch charge. Both ranks see the same
+// counts and so make the same deal; an expert's rows and GEMM are the same wherever it runs.
+inline void balance(const int* counts,int* owner) {
+    int order[256];
+    for(int i=0;i<256;++i) order[i]=i;
+    std::stable_sort(order,order+256,[&](int a,int b){return counts[a]>counts[b];});
+    long load[2]={0,0};
+    for(int j=0;j<256;++j) {
+        const int i=order[j];
+        if(!counts[i]) break;
+        const int r=load[1]<load[0];
+        owner[i]=r;
+        load[r]+=counts[i]+16;
+    }
+}
+
 template<class Out>
 __global__ void reduce(const B* routed, const B* weights, const int* position,
                        const B* shared, const B* gate, Out* out) {
@@ -341,32 +358,56 @@ inline void moe(Ctx& c,const Weights& w,const B* x,Out* out,int n) {
     ex::route<<<n,32>>>(logits,ids,weights,offsets);
     int counts[256];
     CUDA_TRY(cudaMemcpy(counts,offsets,sizeof(counts),cudaMemcpyDeviceToHost));
-    int starts[256], width=0, total=0;
-    for(int i=0;i<256;++i) {
-        starts[i]=total;
-        total+=counts[i];
-        width=std::max(width,counts[i]);
+    // Each rank's experts sit together in rank order, so one contiguous trade completes the routed rows.
+    int owner[256]={}, starts[256]={}, width=0, total=0, lo=0, hi=0, peer_lo=0, peer_hi=0;
+    if(c.split.on()) ex::balance(counts,owner);
+    for(int r=0;r<c.split.world;++r) {
+        const int first=total;
+        for(int i=0;i<256;++i) {
+            if(owner[i]!=r) continue;
+            starts[i]=total;
+            total+=counts[i];
+            if(r==c.split.rank) width=std::max(width,counts[i]);
+        }
+        (r==c.split.rank?lo:peer_lo)=first;
+        (r==c.split.rank?hi:peer_hi)=total;
     }
     if(total!=n*8)throw std::runtime_error("Non-finite Clef-2 expert logits");
     CUDA_TRY(cudaMemcpy(offsets,starts,sizeof(starts),cudaMemcpyHostToDevice));
     auto* rows=c.alloc<B>(n*8*2048);
     ex::positions<<<256,32>>>(ids,offsets,position,n*8);
     ex::gather<<<n*8,256>>>(x,position,rows);
-    c.linear(x,w("mlp.shared_expert_gate.weight"),gate,n,1,2048);
-    auto* a=c.alloc<B>(n*512);
-    auto* b=c.alloc<B>(n*512);
-    c.linear(x,w("mlp.shared_expert.gate_proj.weight"),a,n,512,2048);
-    c.linear(x,w("mlp.shared_expert.up_proj.weight"),b,n,512,2048);
-    ex::gated<<<n,512>>>(a,b,a,512);
-    c.linear(a,w("mlp.shared_expert.down_proj.weight"),shared,n,2048,512);
     const std::string u="mlp.experts.gate_up_proj", d="mlp.experts.down_proj";
     const B* up=w(u), *down=w(d);
     const bool pu=w.packed(u), pd=w.packed(d);
+    // Two ranks: each rank's rows go out in pieces of about equal rows, cut at expert boundaries the same way on
+    // both ranks, each as soon as its experts finish; the shared expert runs while the last piece is in flight.
+    int mine[Split::pieces+1]={}, theirs[Split::pieces+1]={};
+    if(c.split.on()) {
+        auto cut=[&](int r,int first,int last,int* at){
+            const long all=last-first;
+            int j=1, end=first;
+            at[0]=first;
+            for(int i=0;i<256;++i) if(owner[i]==r && counts[i]) {
+                end+=counts[i];
+                while(j<Split::pieces && long(end-first)*Split::pieces>=all*j) at[j++]=end;
+            }
+            while(j<=Split::pieces) at[j++]=last;
+        };
+        cut(c.split.rank,lo,hi,mine);
+        cut(1-c.split.rank,peer_lo,peer_hi,theirs);
+    }
+    int sent=0;
+    auto send_ready=[&](int done){
+        for(;sent<Split::pieces && (mine[sent+1]<=done || done==hi);++sent)
+            c.split.trade_after(sent,rows+size_t(mine[sent])*2048,size_t(mine[sent+1]-mine[sent])*4096,
+                                rows+size_t(theirs[sent])*2048,size_t(theirs[sent+1]-theirs[sent])*4096);
+    };
     B* decoded=(pu||pd)?c.alloc<B>(1024*2048):nullptr;
     auto* product=c.alloc<B>(width*1024);
     auto* act=c.alloc<B>(width*512);
     for(int i=0;i<256;++i) {
-        if(!counts[i]) continue;
+        if(!counts[i] || owner[i]!=c.split.rank) continue;
         B* input=rows+starts[i]*2048;
         const B* ug=up+i*1024*2048;
         const B* dn=down+i*512*2048;
@@ -375,7 +416,17 @@ inline void moe(Ctx& c,const Weights& w,const B* x,Out* out,int n) {
         ex::gated<<<counts[i],512>>>(product,product+512,act,1024);
         if(pd) ex::unpack<<<1024,256>>>(dn,decoded,512);
         c.linear(act,pd?decoded:dn,input,counts[i],2048,512);
+        if(c.split.on()) send_ready(starts[i]+counts[i]);
     }
+    if(c.split.on()) send_ready(hi);
+    c.linear(x,w("mlp.shared_expert_gate.weight"),gate,n,1,2048);
+    auto* a=c.alloc<B>(n*512);
+    auto* b=c.alloc<B>(n*512);
+    c.linear(x,w("mlp.shared_expert.gate_proj.weight"),a,n,512,2048);
+    c.linear(x,w("mlp.shared_expert.up_proj.weight"),b,n,512,2048);
+    ex::gated<<<n,512>>>(a,b,a,512);
+    c.linear(a,w("mlp.shared_expert.down_proj.weight"),shared,n,2048,512);
+    if(c.split.on()) c.split.join();
     ex::reduce<<<n*8,256>>>(rows,weights,position,shared,gate,out);
     CUDA_TRY(cudaGetLastError());
 }
