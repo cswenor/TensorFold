@@ -43,7 +43,47 @@ struct Weights {
     }
     bool packed(const std::string& name) const {return get(name).packed;}
 };
+// Two ranks split one record: each runs half the routed experts and one attention KV group, then they trade
+// those rows. `swap` sends `send` to the other rank and receives its rows into `recv`, ordered on `stream`.
+using Swap=int (*)(void* ctx,const void* send,uint64_t send_bytes,void* recv,uint64_t recv_bytes,void* stream);
+struct Split {
+    // Expert rows go out in this many pieces, each as soon as its experts finish, on the trade stream.
+    static constexpr int pieces=4;
+    int rank=0, world=1;
+    Swap swap=nullptr;
+    void* ctx=nullptr;
+    cudaStream_t stream=nullptr;
+    cudaEvent_t ready[pieces+1]={};
+    Split()=default;
+    Split(const Split&)=delete;
+    Split& operator=(const Split&)=delete;
+    bool on() const {return world==2;}
+    void open(int r,Swap s,void* c){
+        rank=r; world=2; swap=s; ctx=c;
+        if(!stream)CUDA_TRY(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+        for(auto& e:ready) if(!e)CUDA_TRY(cudaEventCreateWithFlags(&e,cudaEventDisableTiming));
+    }
+    ~Split(){
+        for(auto e:ready) if(e)cudaEventDestroy(e);
+        if(stream)cudaStreamDestroy(stream);
+    }
+    void trade(const void* send,size_t send_bytes,void* recv,size_t recv_bytes,cudaStream_t on_stream=nullptr) const {
+        if(swap(ctx,send,send_bytes,recv,recv_bytes,on_stream)!=0)throw std::runtime_error("Clef-2 rank exchange failed");
+    }
+    // Trade `piece` on the trade stream once the library's stream has reached this point.
+    void trade_after(int piece,const void* send,size_t send_bytes,void* recv,size_t recv_bytes) const {
+        CUDA_TRY(cudaEventRecord(ready[piece],nullptr));
+        CUDA_TRY(cudaStreamWaitEvent(stream,ready[piece],0));
+        trade(send,send_bytes,recv,recv_bytes,stream);
+    }
+    // The library's stream waits for every trade issued so far.
+    void join() const {
+        CUDA_TRY(cudaEventRecord(ready[pieces],stream));
+        CUDA_TRY(cudaStreamWaitEvent(nullptr,ready[pieces],0));
+    }
+};
 struct Ctx {
+    Split split;
     cublasHandle_t blas=nullptr;
     unsigned char *base=nullptr;
     size_t capacity=0, used=0, peak=0;
