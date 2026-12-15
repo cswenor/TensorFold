@@ -43,6 +43,46 @@ __global__ void activate(B* low, B* inject, int n) {
     if (inject && i < n * 4) inject[i] = 2 * sigmoid(f(inject[i]) * 0.25f);
 }
 
+// normalize's 32-thread arithmetic with a warp per (row, stream); it stores only each item's inverse RMS.
+__global__ void normalize_warp(const float* h, const B* scale, float* inv_out, B* projected, int items) {
+    const int item = blockIdx.x * 8 + threadIdx.x / 32, t = threadIdx.x % 32;
+    if (item >= items) return;
+    const int base = item * 2048;
+    float acc[4] = {};
+    for (int j = t * 4; j < 2048; j += 128) {
+        const auto x = *reinterpret_cast<const float4*>(h + base + j);
+        acc[0] += __fmul_rn(x.x, x.x);
+        acc[1] += __fmul_rn(x.y, x.y);
+        acc[2] += __fmul_rn(x.z, x.z);
+        acc[3] += __fmul_rn(x.w, x.w);
+    }
+    float ss = acc[0] + acc[1] + acc[2] + acc[3];
+    #pragma unroll
+    for (int d = 16; d; d /= 2) ss += __shfl_down_sync(0xffffffffu, ss, d);
+    const float inv = rsqrtf(__shfl_sync(0xffffffffu, ss, 0) / 2048.0f + 1e-6f);
+    if (t == 0) inv_out[item] = inv;
+    for (int j = t; j < 2048; j += 32) {
+        const int i = base + j;
+        projected[i] = __float2bfloat16_rn(__fmul_rn(h[i], inv) * (1.0f + f(scale[i % 8192])));
+    }
+}
+
+template<class Out>
+__global__ void combine_fused(const B* high, const float* h, const float* inv, const B* scale, Out* out, bool first) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const int base = (i / 2048) * 8192 + i % 2048;
+    float sum = 0;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int k = base + j * 2048;
+        const float a = __fmul_rn(h[k], inv[k / 2048]) * (1.0f + f(scale[k % 8192]));
+        const float norm = first ? round_bf(a) : a;
+        const float product = __fmul_rn(sigmoid(f(high[k])), norm);
+        sum += first ? round_bf(product) : product;
+    }
+    out[i] = first ? round_bf(sum * 0.25f) : sum * 0.25f;
+}
+
 template<class Out>
 __global__ void combine(const B* high, const float* norm, Out* out, bool first) {
     const int i = blockIdx.x * 256 + threadIdx.x;
@@ -183,16 +223,21 @@ template<class Out>
 inline void mix(Ctx& c,const Weights& w,const float* h,Out* out,B* inject,int n,
                 const std::string& prefix,bool first) {
     namespace ex=expert_detail;
-    auto* norm=c.alloc<float>(n*8192);
+    // From four rows a warp per item reduces bit for bit, and combine recomputes the normalised values.
+    const bool fused=n>=4;
+    auto* norm=fused?nullptr:c.alloc<float>(n*8192);
+    auto* inv=fused?c.alloc<float>(n*4):nullptr;
     auto* projections=c.alloc<B>(n*8192);
     auto* low=c.alloc<B>(n*256);
     auto* high=c.alloc<B>(n*8192);
-    ex::normalize<<<n*4,n==1?128:n<4?64:32>>>(h,w(prefix+"hc_norm.weight"),norm,projections,first);
+    if(fused)ex::normalize_warp<<<(n*4+7)/8,256>>>(h,w(prefix+"hc_norm.weight"),inv,projections,n*4);
+    else ex::normalize<<<n*4,n==1?128:64>>>(h,w(prefix+"hc_norm.weight"),norm,projections,first);
     c.linear(projections,w(prefix+"input_mix_weight_down.weight"),low,n,256,8192);
     if(inject) c.linear(projections,w(prefix+"block_inject_weight.weight"),inject,n,4,8192);
     ex::activate<<<n,256>>>(low,inject,n);
     c.linear(low,w(prefix+"input_mix_weight_up.weight"),high,n,8192,256);
-    ex::combine<<<n*8,256>>>(high,norm,out,first);
+    if(fused)ex::combine_fused<<<n*8,256>>>(high,h,inv,w(prefix+"hc_norm.weight"),out,first);
+    else ex::combine<<<n*8,256>>>(high,norm,out,first);
     CUDA_TRY(cudaGetLastError());
 }
 

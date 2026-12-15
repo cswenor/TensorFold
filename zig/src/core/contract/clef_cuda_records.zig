@@ -11,13 +11,14 @@ const Entry = struct {
     static: u32 = 0,
 };
 
-// One entry per emitted specialization. normalize uses 32, 64 or 128 threads.
+// One entry per emitted specialization. normalize uses 64 or 128 threads.
 const entries = [_]Entry{
     .{ .name = "ple.gate", .symbol = "_ZN4clef10ple_detail4gateEPK13__nv_bfloat16S3_S3_Pf", .threads = 32, .regs = 44, .static = 128 },
     .{ .name = "ple.conv", .symbol = "_ZN4clef10ple_detail4convEPK13__nv_bfloat16S3_Pf", .threads = 256, .regs = 18 },
     .{ .name = "ple.norm_bf16", .symbol = "_ZN4clef10ple_detail4normI13__nv_bfloat16EEvPKT_PKS2_PS2_", .threads = 32, .regs = 39, .static = 128 },
     .{ .name = "ple.norm_f32", .symbol = "_ZN4clef10ple_detail4normIfEEvPKT_PK13__nv_bfloat16PS5_", .threads = 32, .regs = 40, .static = 128 },
     .{ .name = "expert.normalize", .symbol = "_ZN4clef13expert_detail9normalizeEPKfPK13__nv_bfloat16PfPS3_b", .threads = 128, .regs = 40, .static = 512 },
+    .{ .name = "expert.normalize_warp", .symbol = "_ZN4clef13expert_detail14normalize_warpEPKfPK13__nv_bfloat16PfPS3_i", .threads = 256, .regs = 24 },
     .{ .name = "expert.activate", .symbol = "_ZN4clef13expert_detail8activateEP13__nv_bfloat16S2_i", .threads = 256, .regs = 18 },
     .{ .name = "expert.gated", .symbol = "_ZN4clef13expert_detail5gatedEPK13__nv_bfloat16S3_PS1_i", .threads = 512, .regs = 17 },
     .{ .name = "expert.route", .symbol = "_ZN4clef13expert_detail5routeEPK13__nv_bfloat16PiPS1_S4_", .threads = 32, .regs = 38, .static = 64 },
@@ -26,6 +27,8 @@ const entries = [_]Entry{
     .{ .name = "expert.unpack", .symbol = "_ZN4clef13expert_detail6unpackEPK13__nv_bfloat16PS1_i", .threads = 256, .regs = 11 },
     .{ .name = "expert.combine_bf16", .symbol = "_ZN4clef13expert_detail7combineI13__nv_bfloat16EEvPKS2_PKfPT_b", .threads = 256, .regs = 17 },
     .{ .name = "expert.combine_f32", .symbol = "_ZN4clef13expert_detail7combineIfEEvPK13__nv_bfloat16PKfPT_b", .threads = 256, .regs = 17 },
+    .{ .name = "expert.combine_fused_bf16", .symbol = "_ZN4clef13expert_detail13combine_fusedI13__nv_bfloat16EEvPKS2_PKfS6_S4_PT_b", .threads = 256, .regs = 22 },
+    .{ .name = "expert.combine_fused_f32", .symbol = "_ZN4clef13expert_detail13combine_fusedIfEEvPK13__nv_bfloat16PKfS6_S4_PT_b", .threads = 256, .regs = 22 },
     .{ .name = "expert.reduce_f32", .symbol = "_ZN4clef13expert_detail6reduceIfEEvPK13__nv_bfloat16S4_PKiS4_S4_PT_", .threads = 256, .regs = 36 },
     .{ .name = "expert.reduce_bf16", .symbol = "_ZN4clef13expert_detail6reduceI13__nv_bfloat16EEvPKS2_S4_PKiS4_S4_PT_", .threads = 256, .regs = 36 },
     .{ .name = "delta.decay", .symbol = "_ZN4clef12delta_detail5decayEPK13__nv_bfloat16S3_S3_Pfii", .threads = 64, .regs = 16, .static = 256 },
