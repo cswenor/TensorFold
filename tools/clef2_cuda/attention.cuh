@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "flash.cuh"
 #include <cub/block/block_radix_sort.cuh>
 
 // Clef-2 pools one unpadded sequence in groups of four with a 512-group budget.
@@ -268,7 +269,8 @@ inline void sdpa(Ctx& c, const B* q, const B* k, const B* v, const B* qg, const 
 }
 } // namespace full_attn
 
-inline void attention(Ctx& c, const Weights& w, const B* x, B* out, int n) {
+// `fused` (fast tier) runs the flash kernel instead of the exact chunked one.
+inline void attention(Ctx& c, const Weights& w, const B* x, B* out, int n, bool fused = false) {
     if (n <= 0 || n > 8192) throw std::runtime_error("Clef-2 CUDA attention supports 1 to 8192 tokens");
     B* cs = c.alloc<B>(n*64);
     full_attn::rotary<<<(n+7)/8, 256>>>(cs, n);
@@ -289,7 +291,8 @@ inline void attention(Ctx& c, const Weights& w, const B* x, B* out, int n) {
     CUDA_TRY(cudaGetLastError());
     c.rewind(mark);
     B* y = c.alloc<B>(n * 4096);
-    full_attn::sdpa(c, q, k, v, qg, mask, y, n);
+    if (fused) full_attn::flash(c, q, k, v, qg, mask, y, n);
+    else full_attn::sdpa(c, q, k, v, qg, mask, y, n);
     c.linear(y, w("self_attn.o_proj.weight"), out, n, 2048, 4096);
 }
 } // namespace clef
