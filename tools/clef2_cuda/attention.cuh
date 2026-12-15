@@ -298,14 +298,13 @@ inline void attention(Ctx& c, const Weights& w, const B* x, B* out, int n, bool 
     c.rewind(mark);
     B* y = c.alloc<B>(n * 4096);
     if (c.split.on()) {
-        // Each rank attends with its own KV group's eight heads, then the ranks trade those column halves of y.
+        // Ranks 0 and 1 each attend with one KV group's eight heads (further ranks have no attention share), then
+        // the ranks gather those column halves of y.
         const int g = c.split.rank;
-        full_attn::sdpa(c, q, k, v, qg, mask, y, n, g);
-        B* mine = c.alloc<B>(n * 2048);
-        B* theirs = c.alloc<B>(n * 2048);
-        CUDA_TRY(cudaMemcpy2DAsync(mine, 4096, y + g * 2048, 8192, 4096, n, cudaMemcpyDeviceToDevice));
-        c.split.trade(mine, size_t(n) * 4096, theirs, size_t(n) * 4096);
-        CUDA_TRY(cudaMemcpy2DAsync(y + (1 - g) * 2048, 8192, theirs, 4096, 4096, n, cudaMemcpyDeviceToDevice));
+        if (g < 2) full_attn::sdpa(c, q, k, v, qg, mask, y, n, g);
+        Block blocks[Split::max_world] = {};
+        for (int r = 0; r < 2; ++r) blocks[r] = {0, n, size_t(r) * 4096, 4096};
+        c.gather_blocks(y, 8192, blocks);
     } else if (fused) {
         full_attn::flash(c, q, k, v, qg, mask, y, n);
     } else {

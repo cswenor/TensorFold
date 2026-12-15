@@ -1,13 +1,13 @@
-//! Clef-2 decisions on two ranks (`--tp 2`): fabric's session, rank 0's record ids and the library's row trades.
+//! Clef-2 decisions on two or four ranks (`--tp 2|4`): fabric's session, rank 0's record ids, the library's gathers.
 const std = @import("std");
 const builtin = @import("builtin");
 const cuda = @import("cuda");
 const tp = @import("tp");
 const sys = @import("sys");
 
-pub const Options = struct { rank: u32, master: []const u8 = "", master_port: u16 = 29551, device: u32 = 0 };
+pub const Options = struct { rank: u32, world: u32 = 2, master: []const u8 = "", master_port: u16 = 29551, device: u32 = 0 };
 
-/// What both ranks must share before they meet: the checkpoint's shape files, the server and the CUDA library.
+/// What every rank must share before they meet: the checkpoint's shape files, the server and the CUDA library.
 pub const Identity = extern struct {
     config: [32]u8,
     index: [32]u8,
@@ -43,8 +43,8 @@ pub fn identity(a: std.mem.Allocator, io: std.Io, dir: []const u8, library: []co
     };
 }
 
-/// The library's trade: this rank's `send` to the other rank, the other's rows into `recv`, on `stream`.
-pub const Swap = *const fn (?*anyopaque, ?*const anyopaque, u64, ?*anyopaque, u64, ?*anyopaque) callconv(.c) c_int;
+/// The library's gather: every rank's part r (`parts[r]`, `bytes[r]`; its own already in place) whole on every rank.
+pub const Gather = *const fn (?*anyopaque, [*]const ?*anyopaque, [*]const u64, ?*anyopaque) callconv(.c) c_int;
 
 pub const Ranks = if (builtin.os.tag == .linux) LinuxRanks else StubRanks;
 
@@ -60,7 +60,7 @@ const StubRanks = struct {
     pub fn next(_: *StubRanks) !?[]const u32 {
         return error.Clef2RanksNeedLinux;
     }
-    pub fn swap(_: ?*anyopaque, _: ?*const anyopaque, _: u64, _: ?*anyopaque, _: u64, _: ?*anyopaque) callconv(.c) c_int {
+    pub fn gather(_: ?*anyopaque, _: [*]const ?*anyopaque, _: [*]const u64, _: ?*anyopaque) callconv(.c) c_int {
         return -1;
     }
 };
@@ -68,14 +68,16 @@ const StubRanks = struct {
 const LinuxRanks = struct {
     gpa: std.mem.Allocator,
     rank: u32,
+    world: u32,
     inner: tp.Session,
     words: std.ArrayList(i64) = .empty,
     ids: std.ArrayList(u32) = .empty,
 
     /// Rank 0 listens on `master` (`--master`, else TF_TP_MASTER); the session's bootstrap proves the rank key.
     pub fn open(gpa: std.mem.Allocator, d: *const cuda.Driver, o: Options, mine: Identity) !*LinuxRanks {
-        if (o.rank > 1) return error.BadRank;
-        var cfg = try tp.Config.fromEnvFor(2, o.rank);
+        if (o.world != 2 and o.world != 4) return error.BadWorld;
+        if (o.rank >= o.world) return error.BadRank;
+        var cfg = try tp.Config.fromEnvFor(o.world, o.rank);
         cfg.device = o.device;
         if (o.master.len > 0) cfg.master = o.master;
         if (sys.environment.rawText("TF_TP_PORT") == null) {
@@ -84,16 +86,16 @@ const LinuxRanks = struct {
         }
         const s = try gpa.create(LinuxRanks);
         errdefer gpa.destroy(s);
-        s.* = .{ .gpa = gpa, .rank = o.rank, .inner = undefined };
-        // NCCL carries the trades: they are hundreds of KiB to hundreds of MiB, past the mailbox and RoCE sizes
+        s.* = .{ .gpa = gpa, .rank = o.rank, .world = o.world, .inner = undefined };
+        // NCCL carries the gathers: they are hundreds of KiB to hundreds of MiB, past the mailbox and RoCE sizes
         try s.inner.open(d, cfg, "");
         errdefer s.inner.close();
         try s.verify(d, mine);
-        std.log.info("Clef-2: rank {d} of 2 up, experts and attention KV groups split", .{o.rank});
+        std.log.info("Clef-2: rank {d} of {d} up, experts, attention and gated-delta heads split", .{ o.rank, o.world });
         return s;
     }
 
-    /// Rank 0 first tells the other rank to stop, ahead of its hang-up, so rank 1 ends without fail-fast's exit.
+    /// Rank 0 first tells the other ranks to stop, ahead of its hang-up, so they end without fail-fast's exit.
     pub fn close(s: *LinuxRanks) void {
         if (s.rank == 0) {
             s.inner.plan.send(&.{0}) catch {};
@@ -109,16 +111,16 @@ const LinuxRanks = struct {
         const sz = @sizeOf(Identity);
         var stream = try cuda.Stream.init(d, true);
         defer stream.deinit();
-        var dev = try cuda.DeviceBuffer.alloc(d, 3 * sz);
+        var dev = try cuda.DeviceBuffer.alloc(d, (1 + s.world) * sz);
         defer dev.free();
         try dev.uploadAsync(0, std.mem.asBytes(&mine), stream.handle);
         const c = s.inner.comm();
         try c.allGather(dev.ptr, dev.ptr + sz, sz, .u8, stream.handle);
         try stream.synchronize();
         try c.check();
-        var both: [2]Identity = undefined;
-        try dev.download(sz, std.mem.sliceAsBytes(&both));
-        for (both) |x| if (!std.mem.eql(u8, std.mem.asBytes(&mine), std.mem.asBytes(&x))) return error.Clef2RankIdentityMismatch;
+        var all: [4]Identity = undefined;
+        try dev.download(sz, std.mem.sliceAsBytes(all[0..s.world]));
+        for (all[0..s.world]) |x| if (!std.mem.eql(u8, std.mem.asBytes(&mine), std.mem.asBytes(&x))) return error.Clef2RankIdentityMismatch;
     }
 
     /// Rank 0: a record's ids, sent before its own forward starts (words: 1, then the ids).
@@ -130,7 +132,7 @@ const LinuxRanks = struct {
         try s.inner.plan.send(s.words.items);
     }
 
-    /// Rank 1: the next record's ids, or null once rank 0 stops (or hangs up).
+    /// Ranks past 0: the next record's ids, or null once rank 0 stops (or hangs up).
     pub fn next(s: *LinuxRanks) !?[]const u32 {
         const msg = s.inner.plan.recvGrow(s.gpa, &s.words) catch |e| switch (e) {
             error.PeerClosed => return null,
@@ -145,21 +147,31 @@ const LinuxRanks = struct {
         return s.ids.items;
     }
 
-    /// The library's trade, as one NCCL group: this rank's rows go out while the other rank's come in.
-    pub fn swap(ctx: ?*anyopaque, send_ptr: ?*const anyopaque, send_bytes: u64, recv_ptr: ?*anyopaque, recv_bytes: u64, stream: ?*anyopaque) callconv(.c) c_int {
+    /// One NCCL group: two ranks send and receive; more broadcast each part from its rank (a ring all-gather of parts).
+    pub fn gather(ctx: ?*anyopaque, parts: [*]const ?*anyopaque, bytes: [*]const u64, stream: ?*anyopaque) callconv(.c) c_int {
         const s: *LinuxRanks = @ptrCast(@alignCast(ctx orelse return -1));
         const n = &s.inner.nccl;
         const api = n.lib.api;
-        const peer: c_int = @intCast(1 - s.rank);
         const st: cuda.abi.Stream = @ptrCast(stream);
-        const out: cuda.abi.DevicePtr = @intFromPtr(send_ptr);
-        const in: cuda.abi.DevicePtr = @intFromPtr(recv_ptr);
+        const at = struct {
+            fn ptr(p: ?*anyopaque) cuda.abi.DevicePtr {
+                return @intFromPtr(p);
+            }
+        }.ptr;
         n.lib.check(api.ncclGroupStart(), "ncclGroupStart") catch return -1;
-        const a = api.ncclSend(out, @intCast(send_bytes), .u8, peer, n.comm, st);
-        const b = api.ncclRecv(in, @intCast(recv_bytes), .u8, peer, n.comm, st);
+        var status: c_int = 0;
+        if (s.world == 2) {
+            const peer: u32 = 1 - s.rank;
+            if (bytes[s.rank] > 0 and status == 0) status = api.ncclSend(at(parts[s.rank]), @intCast(bytes[s.rank]), .u8, @intCast(peer), n.comm, st);
+            if (bytes[peer] > 0 and status == 0) status = api.ncclRecv(at(parts[peer]), @intCast(bytes[peer]), .u8, @intCast(peer), n.comm, st);
+        } else {
+            for (0..s.world) |r| {
+                if (bytes[r] == 0 or status != 0) continue;
+                status = api.ncclBroadcast(at(parts[r]), at(parts[r]), @intCast(bytes[r]), .u8, @intCast(r), n.comm, st);
+            }
+        }
         const e = api.ncclGroupEnd();
-        n.lib.check(a, "ncclSend") catch return -1;
-        n.lib.check(b, "ncclRecv") catch return -1;
+        n.lib.check(status, "ncclSend/ncclRecv/ncclBroadcast") catch return -1;
         n.lib.check(e, "ncclGroupEnd") catch return -1;
         return 0;
     }

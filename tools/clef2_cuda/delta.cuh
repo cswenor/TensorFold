@@ -158,10 +158,10 @@ inline void product(Ctx& c, const B* a, const B* b, B* out, int m, int n, int k,
 }
 } // namespace delta_detail
 
-// With two ranks each runs the recurrence for half the value heads (and their key heads); every per-head buffer
-// is head-major, so a rank's heads are its own smaller buffers, and the kernels read the shared inputs through
-// offsets. Rank 1 first copies its heads' convolution columns to where head 0's would be. The ranks then trade
-// their heads' gated outputs, and both run the whole output projection.
+// Split over ranks, each runs the recurrence for its share of the value heads (and their key heads); every per-head
+// buffer is head-major, so a rank's heads are its own smaller buffers, and the kernels read the shared inputs
+// through offsets. A rank past the first copies its heads' convolution columns to where head 0's would be. The
+// ranks then gather their heads' gated outputs, and every rank runs the whole output projection.
 inline void delta(Ctx& c, const Weights& w, const B* x, B* out, int n) {
     using namespace delta_detail;
     B *packed = c.alloc<B>(size_t(n) * 8192), *z = c.alloc<B>(size_t(n) * 4096);
@@ -172,7 +172,7 @@ inline void delta(Ctx& c, const Weights& w, const B* x, B* out, int n) {
     c.linear(x, w("linear_attn.in_proj_a.weight"), a, n, heads, 2048);
 
     const bool split = c.split.on();
-    const int count = split ? heads / 2 : heads, h0 = split ? c.split.rank * count : 0;
+    const int count = heads / c.split.world, h0 = c.split.rank * count;
     const int my_cells = count * rows * dim, my_pairs = count * rows * rows, my_states = count * dim * dim;
     const B* conv_weight = w("linear_attn.conv1d.weight");
     const B* mixed = packed;
@@ -244,13 +244,10 @@ inline void delta(Ctx& c, const Weights& w, const B* x, B* out, int n) {
     }
     CUDA_TRY(cudaGetLastError());
     if (split) {
-        // Each rank's gated heads are one column block of z; trade them so both hold every head.
-        B* mine = c.alloc<B>(size_t(n) * 2048);
-        B* theirs = c.alloc<B>(size_t(n) * 2048);
-        const int peer = (1 - c.split.rank) * count * dim;
-        CUDA_TRY(cudaMemcpy2DAsync(mine, 4096, z + h0 * dim, 8192, 4096, n, cudaMemcpyDeviceToDevice));
-        c.split.trade(mine, size_t(n) * 4096, theirs, size_t(n) * 4096);
-        CUDA_TRY(cudaMemcpy2DAsync(z + peer, 8192, theirs, 4096, 4096, n, cudaMemcpyDeviceToDevice));
+        // Each rank's gated heads are one column block of z; gather them so every rank holds every head.
+        Block blocks[Split::max_world] = {};
+        for (int r = 0; r < c.split.world; ++r) blocks[r] = {0, n, size_t(r) * count * dim * 2, size_t(count) * dim * 2};
+        c.gather_blocks(z, 8192, blocks);
     }
     c.linear(z, w("linear_attn.out_proj.weight"), out, n, 2048, 4096);
 }

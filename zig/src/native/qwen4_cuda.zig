@@ -60,7 +60,7 @@ const P = struct {
     const Ranks = @import("clef_ranks.zig").Ranks;
     const Joint = struct {
         precision: ?Precision = null,
-        /// `--tp 2`: rank 0 sends each record's ids before its forward; rank 1 only replays them (followDecisions).
+        /// `--tp 2|4`: rank 0 sends each record's ids before its forward; the others replay them (followDecisions).
         ranks: ?*Ranks = null,
         record: Engine.Tensor = undefined,
         head: *JS.Head,
@@ -128,7 +128,7 @@ const P = struct {
         var precision: ?Precision = null;
         var ranks: ?*Ranks = null;
         try Precision.validateRoute(uses_tfp6, e.gpu.tfp6 != null, e.reader.stats.routed.isBf16());
-        if (o.tp == 2 and uses_tfp6) return error.Clef2RanksNeedBf16Experts;
+        if (o.tp > 1 and uses_tfp6) return error.Clef2RanksNeedBf16Experts;
         errdefer if (ranks) |r| r.close();
         errdefer if (precision) |*v| v.deinit();
         if (!uses_tfp6) {
@@ -137,13 +137,13 @@ const P = struct {
             const path = try std.fs.path.join(a, &.{ bin, "libclef_cuda.so" });
             defer a.free(path);
             precision = try Precision.init(path, e);
-            // each rank has bound its whole checkpoint before the two meet
-            if (o.tp == 2) {
+            // each rank has bound its whole checkpoint before the ranks meet
+            if (o.tp > 1) {
                 const mine = try @import("clef_ranks.zig").identity(a, io, dir, path);
-                ranks = try Ranks.open(a, &p.driver, .{ .rank = o.rank, .master = o.master, .master_port = o.master_port, .device = p.device }, mine);
+                ranks = try Ranks.open(a, &p.driver, .{ .rank = o.rank, .world = o.tp, .master = o.master, .master_port = o.master_port, .device = p.device }, mine);
             }
         }
-        if (ranks) |r| try precision.?.split(r.rank, &Ranks.swap, r);
+        if (ranks) |r| try precision.?.split(r.rank, r.world, &Ranks.gather, r);
         const j = try a.create(Joint);
         errdefer a.destroy(j);
         var w = try JS.weights.Weights.upload(a, &p.driver, &hd.file, &hd.weights);
@@ -154,19 +154,21 @@ const P = struct {
         j.precision = precision;
         j.ranks = ranks;
         if (j.precision != null) {
-            std.log.info("Clef-2 BF16 full-record CUDA{s}", .{if (ranks) |r| if (r.rank == 0) ", split with rank 1" else ", rank 1 replaying rank 0's records" else ""});
+            if (ranks) |r| {
+                if (r.rank == 0) std.log.info("Clef-2 BF16 full-record CUDA, split over {d} ranks", .{r.world}) else std.log.info("Clef-2 BF16 full-record CUDA, rank {d} of {d} replaying rank 0's records", .{ r.rank, r.world });
+            } else std.log.info("Clef-2 BF16 full-record CUDA", .{});
         }
         adapter.joint = .{ .ptr = j, .info = .{ .max_rows = @intCast(b.rows), .max_questions = @intCast(b.questions), .max_options = @intCast(b.options) }, .open = Joint.begin, .consume = Joint.consume, .finish = Joint.finish, .close = Joint.release, .deinit = Joint.deinit };
     }
-    /// Rank 1 of `--tp 2`: each record rank 0 sends runs through this rank's share until rank 0 stops.
+    /// The ranks past 0 of `--tp 2|4`: each record rank 0 sends runs through this rank's share until rank 0 stops.
     pub fn followDecisions(joint: *anyopaque) !void {
         const j = Joint.from(joint);
         const r = j.ranks orelse return error.Clef2NotSplit;
         const v = if (j.precision) |*x| x else return error.Clef2NotSplit;
         while (try r.next()) |ids| {
-            // rank 0 refuses the same record the same way, before either rank's first trade
+            // rank 0 refuses the same record the same way, before any rank's first gather
             v.run(ids) catch |err| {
-                std.log.warn("Clef-2 rank 1: a record of {d} tokens failed: {t}", .{ ids.len, err });
+                std.log.warn("Clef-2 rank {d}: a record of {d} tokens failed: {t}", .{ r.rank, ids.len, err });
                 continue;
             };
             v.release();

@@ -161,10 +161,10 @@ pub const Precision = struct {
         if (linux) self.lib.close();
         self.* = undefined;
     }
-    /// Two ranks (`clef_ranks.zig`): from here on each forward runs this rank's share and trades rows through `swap`.
-    pub fn split(self: *Precision, rank: u32, swap: *const anyopaque, ctx: *anyopaque) !void {
+    /// Two or four ranks (`clef_ranks.zig`): each forward runs this rank's share and gathers rows through `gather`.
+    pub fn split(self: *Precision, rank: u32, world: u32, gather: *const anyopaque, ctx: *anyopaque) !void {
         const f = self.lib.lookup(Split, "clef_split") orelse return error.IncompatibleClefPrecision;
-        if (f(self.ctx, @intCast(rank), 2, swap, ctx) != 0) return error.PrecisionSplitFailed;
+        if (f(self.ctx, @intCast(rank), @intCast(world), gather, ctx) != 0) return error.PrecisionSplitFailed;
     }
     pub fn release(self: *Precision) void {
         self.clear(self.ctx);

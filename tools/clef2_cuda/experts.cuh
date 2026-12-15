@@ -280,20 +280,36 @@ __global__ void unpack(const B* src, B* dst, int k) {
     *reinterpret_cast<uint2*>(dst+r*k+c) = *reinterpret_cast<const uint2*>(src+idx);
 }
 
-// Two ranks hold every expert, so each layer deals its routed experts out by load: largest count first, to the
-// lighter rank (rank 0 on ties), each expert costing its rows plus a fixed launch charge. Both ranks see the same
-// counts and so make the same deal; an expert's rows and GEMM are the same wherever it runs.
-inline void balance(const int* counts,int* owner) {
+// Every rank holds every expert, so each layer deals its routed experts out by load: largest count first, to the
+// lightest rank (the lowest on ties), each expert costing its rows plus a fixed launch charge. All ranks see the
+// same counts and so make the same deal; an expert's rows and GEMM are the same wherever it runs.
+inline void balance(const int* counts,int* owner,int world) {
     int order[256];
     for(int i=0;i<256;++i) order[i]=i;
     std::stable_sort(order,order+256,[&](int a,int b){return counts[a]>counts[b];});
-    long load[2]={0,0};
+    long load[Split::max_world]={};
     for(int j=0;j<256;++j) {
         const int i=order[j];
         if(!counts[i]) break;
-        const int r=load[1]<load[0];
+        int r=0;
+        for(int q=1;q<world;++q) if(load[q]<load[r]) r=q;
         owner[i]=r;
         load[r]+=counts[i]+16;
+    }
+}
+
+// Each rank's rows [first[r], first[r+1]) go out in Split::pieces parts of about equal rows, cut at expert boundaries
+// the same way on every rank: at[r][p] is where rank r's part p starts (at[r][pieces] = first[r+1]).
+inline void cut_pieces(const int* counts,const int* owner,int world,const int* first,int at[][Split::pieces+1]) {
+    for(int r=0;r<world;++r) {
+        const long all=first[r+1]-first[r];
+        int j=1, end=first[r];
+        at[r][0]=first[r];
+        for(int i=0;i<256;++i) if(owner[i]==r && counts[i]) {
+            end+=counts[i];
+            while(j<Split::pieces && long(end-first[r])*Split::pieces>=all*j) at[r][j++]=end;
+        }
+        while(j<=Split::pieces) at[r][j++]=first[r+1];
     }
 }
 
@@ -358,20 +374,20 @@ inline void moe(Ctx& c,const Weights& w,const B* x,Out* out,int n) {
     ex::route<<<n,32>>>(logits,ids,weights,offsets);
     int counts[256];
     CUDA_TRY(cudaMemcpy(counts,offsets,sizeof(counts),cudaMemcpyDeviceToHost));
-    // Each rank's experts sit together in rank order, so one contiguous trade completes the routed rows.
-    int owner[256]={}, starts[256]={}, width=0, total=0, lo=0, hi=0, peer_lo=0, peer_hi=0;
-    if(c.split.on()) ex::balance(counts,owner);
+    // Each rank's experts sit together in rank order, so one contiguous part per rank completes the routed rows.
+    int owner[256]={}, starts[256]={}, width=0, total=0, first[Split::max_world+1]={};
+    if(c.split.on()) ex::balance(counts,owner,c.split.world);
     for(int r=0;r<c.split.world;++r) {
-        const int first=total;
+        first[r]=total;
         for(int i=0;i<256;++i) {
             if(owner[i]!=r) continue;
             starts[i]=total;
             total+=counts[i];
             if(r==c.split.rank) width=std::max(width,counts[i]);
         }
-        (r==c.split.rank?lo:peer_lo)=first;
-        (r==c.split.rank?hi:peer_hi)=total;
     }
+    first[c.split.world]=total;
+    const int hi=first[c.split.rank+1];
     if(total!=n*8)throw std::runtime_error("Non-finite Clef-2 expert logits");
     CUDA_TRY(cudaMemcpy(offsets,starts,sizeof(starts),cudaMemcpyHostToDevice));
     auto* rows=c.alloc<B>(n*8*2048);
@@ -380,28 +396,22 @@ inline void moe(Ctx& c,const Weights& w,const B* x,Out* out,int n) {
     const std::string u="mlp.experts.gate_up_proj", d="mlp.experts.down_proj";
     const B* up=w(u), *down=w(d);
     const bool pu=w.packed(u), pd=w.packed(d);
-    // Two ranks: each rank's rows go out in pieces of about equal rows, cut at expert boundaries the same way on
-    // both ranks, each as soon as its experts finish; the shared expert runs while the last piece is in flight.
-    int mine[Split::pieces+1]={}, theirs[Split::pieces+1]={};
-    if(c.split.on()) {
-        auto cut=[&](int r,int first,int last,int* at){
-            const long all=last-first;
-            int j=1, end=first;
-            at[0]=first;
-            for(int i=0;i<256;++i) if(owner[i]==r && counts[i]) {
-                end+=counts[i];
-                while(j<Split::pieces && long(end-first)*Split::pieces>=all*j) at[j++]=end;
-            }
-            while(j<=Split::pieces) at[j++]=last;
-        };
-        cut(c.split.rank,lo,hi,mine);
-        cut(1-c.split.rank,peer_lo,peer_hi,theirs);
-    }
+    // Split: each rank's rows go out in pieces, cut at expert boundaries the same way on every rank, each as soon as
+    // this rank's experts in it finish; the shared expert runs while the last piece is in flight.
+    int at[Split::max_world][Split::pieces+1]={};
+    if(c.split.on()) ex::cut_pieces(counts,owner,c.split.world,first,at);
+    const int* mine=at[c.split.rank];
     int sent=0;
     auto send_ready=[&](int done){
-        for(;sent<Split::pieces && (mine[sent+1]<=done || done==hi);++sent)
-            c.split.trade_after(sent,rows+size_t(mine[sent])*2048,size_t(mine[sent+1]-mine[sent])*4096,
-                                rows+size_t(theirs[sent])*2048,size_t(theirs[sent+1]-theirs[sent])*4096);
+        for(;sent<Split::pieces && (mine[sent+1]<=done || done==hi);++sent) {
+            void* parts[Split::max_world]={};
+            uint64_t bytes[Split::max_world]={};
+            for(int r=0;r<c.split.world;++r) {
+                parts[r]=rows+size_t(at[r][sent])*2048;
+                bytes[r]=uint64_t(at[r][sent+1]-at[r][sent])*4096;
+            }
+            c.split.gather_after(sent,parts,bytes);
+        }
     };
     B* decoded=(pu||pd)?c.alloc<B>(1024*2048):nullptr;
     auto* product=c.alloc<B>(width*1024);

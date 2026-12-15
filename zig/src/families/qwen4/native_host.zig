@@ -6,10 +6,10 @@ pub fn refusal(o: anytype) ?[]const u8 {
     return refusalFor(o, .cuda);
 }
 pub fn refusalFor(o: anytype, backend: @import("native_admission.zig").Backend) ?[]const u8 {
-    // two CUDA ranks split one Clef-2 decision record between them (open refuses any other checkpoint)
-    if (backend == .cuda and o.tp == 2) {
-        if (o.rank > 1) return "Qwen4: --rank must be 0 or 1 at --tp 2";
-    } else if (o.tp != 1 or o.rank != 0) return "Qwen4: --tp and --rank need the single-device path (1 and 0), or --tp 2 for Clef-2 decisions on CUDA";
+    // two or four CUDA ranks split one Clef-2 decision record between them (open refuses any other checkpoint)
+    if (backend == .cuda and (o.tp == 2 or o.tp == 4)) {
+        if (o.rank >= o.tp) return "Qwen4: --rank must be below --tp";
+    } else if (o.tp != 1 or o.rank != 0) return "Qwen4: --tp and --rank need the single-device path (1 and 0), or --tp 2 or 4 for Clef-2 decisions on CUDA";
     if (o.vision != null and backend != .metal) return "Qwen4: --vision needs a published dense image schema";
     if (o.kv8) return "Qwen4: --kv-cache fp8 is unsupported; the exact cache stores bf16";
     if (o.prompt_int8) return "Qwen4: --prompt-precision int8 is unsupported; activations stay bf16";
@@ -144,7 +144,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             h.p = try P.open(a, io, o);
             const platform = h.p.?;
             const decision_bytes = if (@hasDecl(P, "decisionBytes")) try P.decisionBytes(a, io, o, cap, uses_tfp6) else 0;
-            if (o.tp == 2 and (decision_bytes == 0 or uses_tfp6 or !@hasDecl(P, "followDecisions"))) return p.reject("Qwen4: --tp 2 splits Clef-2 decisions with BF16 experts only");
+            if (o.tp > 1 and (decision_bytes == 0 or uses_tfp6 or !@hasDecl(P, "followDecisions"))) return p.reject("Qwen4: --tp 2|4 splits Clef-2 decisions with BF16 experts only");
             const room = (try platform.room(a, io)) -| decision_bytes;
             var cache: u64 = if (o.prompt_cache_gib) |g| @intFromFloat(g * 0x1p30) else @min(@as(u64, 8) << 30, room / 10);
             if (cache > room) {
@@ -281,7 +281,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             };
             return .{ .engine = h.host.engine(), .ctx = h, .close = close, .halt = halt, .follow = if (o.rank > 0) follow else null };
         }
-        /// Rank 1 of `--tp 2` serves no requests: it runs rank 0's decision records until rank 0 stops.
+        /// The ranks past 0 of `--tp 2|4` serve no requests: they run rank 0's decision records until rank 0 stops.
         fn follow(p: *anyopaque) anyerror!void {
             const h: *Self = @ptrCast(@alignCast(p));
             if (comptime !@hasDecl(P, "followDecisions")) return error.Clef2NotSplit;

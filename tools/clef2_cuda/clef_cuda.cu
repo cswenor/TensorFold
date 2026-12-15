@@ -227,13 +227,15 @@ extern "C" int clef_configure(Model* m,uint32_t fast) noexcept{
 }
 // 1 when the library keeps its own copies of the routed experts, so the engine may free the BF16 originals.
 extern "C" uint32_t clef_copies_experts(Model* m) noexcept{return m && (m->fast&1)?1:0;}
-// Two ranks split every record from here on: both bind the whole checkpoint and run each forward on the same ids,
-// in the same order; `swap` trades rows with the other rank on the library's stream.
-extern "C" int clef_split(Model* m,int rank,int world,Swap swap,void* ctx) noexcept{
+// Two or four ranks split every record from here on: all bind the whole checkpoint and run each forward on the same
+// ids, in the same order; `gather` makes every rank's rows whole on every rank, on the library's stream. Of the fast
+// tier, only the switches whose kernels know their rank's share may be on.
+constexpr uint32_t split_fast=8;
+extern "C" int clef_split(Model* m,int rank,int world,Gather gather,void* ctx) noexcept{
     return protect([&]{
-        if(!m||m->busy||world!=2||rank<0||rank>=world||!swap)throw std::runtime_error("Invalid Clef-2 rank split");
-        if(m->fast)throw std::runtime_error("The Clef-2 fast tier runs on one rank");
-        m->c.split.open(rank,swap,ctx);
+        if(!m||m->busy||(world!=2&&world!=4)||rank<0||rank>=world||!gather)throw std::runtime_error("Invalid Clef-2 rank split");
+        if(m->fast&~split_fast)throw std::runtime_error("This Clef-2 fast tier setting runs on one rank");
+        m->c.split.open(rank,world,gather,ctx);
     });
 }
 // Reject mismatched shapes before launching any fixed-width kernels.
