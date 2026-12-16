@@ -2362,6 +2362,8 @@ Tools: fail closed on incomplete filtered restart checks in exact_restarts. Than
 
 - **Standalone engine hardening:** vulkan_tf: refuse GGUF tensor counts the file cannot hold.
 
+- Clef-2's opt-in fast tier adds `TF_CLEF_FAST_DELTA=1` (the gated delta-net in one launch a layer) and `TF_CLEF_FAST_MIX=1` (each hyper-connection mix in two fused passes over the streams): a 3,357-token decision on one DGX Spark takes 0.581 s with all four switches, against 0.902 s with experts and attention alone (#9779).
+
 - Clef-2 decisions on CUDA gain an opt-in fast tier outside the exact receipts: `TF_CLEF_FAST_EXPERTS=1` runs the routed experts as block-scaled MXFP8 (`=4`: MXFP4 weights), and `TF_CLEF_FAST_ATTENTION=1` runs full attention as one flash kernel and the QSA indexer as one GEMM. A 3,357-token decision on one DGX Spark takes 0.902 s against 1.399 s exact (#9778).
 
 - Clef-2's exact BF16 decisions fold each block's residual inject into the next hyper-connection mix, and a decision leases its Qwen4 slot without zeroing the 1.16 GB of recurrent state it never reads; replies are byte for byte the same, and a 3,357-token decision on one DGX Spark takes 1.399 s (was 1.462 s) (#9776).
