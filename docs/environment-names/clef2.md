@@ -8,4 +8,5 @@ for scopes and auditing.
 
 | Name | Scope | Tags |
 | --- | --- | --- |
+| `TF_CLEF_FAST_DENSE` | release, tool, test | other, logs |
 | `TF_CLEF_FAST_TOKEN_SPLIT` | release, tool, test | other, logs |
