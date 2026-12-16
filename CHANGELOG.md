@@ -2362,6 +2362,8 @@ Tools: fail closed on incomplete filtered restart checks in exact_restarts. Than
 
 - **Standalone engine hardening:** vulkan_tf: refuse GGUF tensor counts the file cannot hold.
 
+- Clef-2's exact BF16 decisions fold each block's residual inject into the next hyper-connection mix, and a decision leases its Qwen4 slot without zeroing the 1.16 GB of recurrent state it never reads; replies are byte for byte the same, and a 3,357-token decision on one DGX Spark takes 1.399 s (was 1.462 s) (#9776).
+
 ## 1.4.4
 
 - **`engines/mlx_tf` TFP5 per-rowblock metadata validation:** mlx_tf: validate TFP5 per-rowblock metas before sizing their.
