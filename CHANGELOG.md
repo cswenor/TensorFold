@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- nemotron decision(cuda): NVIDIA Nemotron 3.5 Decision 8B, the BF16 and NVFP4 releases, on /v1/systemone in both attention layouts; opt-in FP8 attention and request batching
+
 - test(server,metal): add regression tests for HTTP spill framing and Metal safety guards (#10052)
 
 - core: add checksummed KV transfer lease and epoch-fenced mesh contract (#10073)
