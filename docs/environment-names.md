@@ -870,6 +870,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_MTP_PLAIN_GUARD` | release, tool, test | other |
 | `TF_MTP_TREES` | release, tool, test | other |
 | `TF_NCCL_LIB` | release, tool, test | loads |
+| `TF_NEMOTRON_DECISION_BATCH` | release, tool, test | other |
 | `TF_NEMOTRON_DECISION_FP8_ATTENTION` | release, tool, test | other |
 | `TF_NEMOTRON_METAL_KV_PAGES` | release, tool, test | other |
 | `TF_NEMOTRON_RANK` | release, tool, test | other |
