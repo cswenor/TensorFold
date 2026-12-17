@@ -555,6 +555,8 @@ test {
     _ = @import("cuda_disk_identity_test.zig");
     _ = cuda_witness;
     _ = @import("cuda_pool_after_warmup.zig");
+    _ = @import("clef_ranks.zig"); // the Clef-2 split's handshake, refusal and weight-digest tests
+    _ = @import("clef_precision.zig");
 }
 test "Learner ownership: actual native close drains Nemotron before any source, trainer or parent free" {
     try @import("nemotron_trainer_test.zig").run(Host, Host.serve, Host.close, false);
